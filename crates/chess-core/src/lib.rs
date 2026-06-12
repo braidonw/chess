@@ -13,6 +13,7 @@ mod board;
 mod fen;
 mod movegen;
 mod moves;
+mod pgn;
 mod san;
 mod types;
 
@@ -21,6 +22,7 @@ pub use board::{Board, CastlingRights};
 pub use fen::FenError;
 pub use movegen::{in_check, is_square_attacked, legal_moves};
 pub use moves::{Move, MoveFlag};
+pub use pgn::{parse_pgn, PgnError, PgnGame};
 pub use san::san;
 pub use types::{Color, Piece, PieceType, Square};
 

@@ -10,4 +10,4 @@ mod eval;
 mod uci;
 
 pub use eval::evaluate;
-pub use uci::Stockfish;
+pub use uci::{Analysis, Score, Stockfish};

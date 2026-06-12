@@ -13,6 +13,25 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+/// An engine evaluation, from the **side-to-move's** perspective: positive is
+/// good for whoever is on move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Score {
+    /// Centipawns (100 = a pawn).
+    Cp(i32),
+    /// Forced mate in this many moves (positive = side to move is mating,
+    /// negative = side to move is getting mated).
+    Mate(i32),
+}
+
+/// The result of analysing a position: its evaluation and the engine's choice.
+#[derive(Clone, Debug)]
+pub struct Analysis {
+    pub score: Score,
+    /// Best move in UCI form, or `None` at a terminal position.
+    pub best_move: Option<String>,
+}
+
 /// A running UCI engine process.
 pub struct Stockfish {
     child: Child,
@@ -101,6 +120,27 @@ impl Stockfish {
         }
     }
 
+    /// Evaluate a position: the score (side-to-move POV) and the best move.
+    ///
+    /// Reads the engine's streamed `info ... score ...` lines, keeping the last
+    /// one (the deepest), and returns once `bestmove` arrives.
+    pub fn analyse(&mut self, fen: &str, movetime_ms: u32) -> io::Result<Analysis> {
+        self.send(&format!("position fen {fen}"))?;
+        self.send(&format!("go movetime {movetime_ms}"))?;
+        let mut score = Score::Cp(0);
+        loop {
+            let line = self.read_line()?;
+            if let Some(parsed) = parse_score(&line) {
+                score = parsed;
+            }
+            if let Some(rest) = line.strip_prefix("bestmove ") {
+                let token = rest.split_whitespace().next().unwrap_or("(none)");
+                let best_move = (token != "(none)").then(|| token.to_string());
+                return Ok(Analysis { score, best_move });
+            }
+        }
+    }
+
     // --- Protocol plumbing --------------------------------------------------
 
     fn handshake(&mut self) -> io::Result<()> {
@@ -155,5 +195,16 @@ impl Drop for Stockfish {
     fn drop(&mut self) {
         let _ = self.send("quit");
         let _ = self.child.wait();
+    }
+}
+
+/// Pull a `Score` out of an `info ... score cp N` / `score mate N` line.
+fn parse_score(line: &str) -> Option<Score> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let i = tokens.iter().position(|&t| t == "score")?;
+    match (tokens.get(i + 1), tokens.get(i + 2)) {
+        (Some(&"cp"), Some(value)) => value.parse().ok().map(Score::Cp),
+        (Some(&"mate"), Some(value)) => value.parse().ok().map(Score::Mate),
+        _ => None,
     }
 }
