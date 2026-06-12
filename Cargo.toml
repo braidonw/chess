@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/chess-core", "crates/chess-gui", "crates/engine"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+# Build dependencies in release-ish mode even in dev so the engine/movegen
+# isn't painfully slow while iterating, but keep our own crates fast to compile.
+[profile.dev.package."*"]
+opt-level = 3

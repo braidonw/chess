@@ -1,0 +1,10 @@
+[package]
+name = "chess-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Bitboard chess board representation, legal move generation, and FEN/PGN parsing."
+
+[dependencies]
+
+[dev-dependencies]
