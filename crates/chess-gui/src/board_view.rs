@@ -54,15 +54,27 @@ const DEFAULT_DIFFICULTY: usize = 1;
 /// Most recent move-pairs shown in the move list.
 const MOVE_ROWS_SHOWN: usize = 16;
 
+/// Which screen the app is showing: live play, or reviewing an imported game.
+#[derive(States, Default, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum AppMode {
+    #[default]
+    Play,
+    Review,
+}
+
 pub struct ChessBoardPlugin;
 
 impl Plugin for ChessBoardPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Selection>()
+        app.init_state::<AppMode>()
+            .init_resource::<Selection>()
             .init_resource::<NeedsRedraw>()
             .init_resource::<NewGamePending>()
             .init_resource::<Promotion>()
             .add_systems(Startup, setup)
+            // Play-mode UI is spawned/torn down on entering/leaving Play.
+            .add_systems(OnEnter(AppMode::Play), enter_play)
+            .add_systems(OnExit(AppMode::Play), exit_play)
             .add_systems(
                 Update,
                 (
@@ -71,13 +83,15 @@ impl Plugin for ChessBoardPlugin {
                     handle_new_game,
                     handle_mouse,
                     drive_engine,
-                    sync_board,
                     update_status_text,
                     update_panel,
+                    drag_follow_cursor,
                 )
-                    .chain(),
+                    .chain()
+                    .run_if(in_state(AppMode::Play)),
             )
-            .add_systems(Update, (drag_follow_cursor, button_visuals, reposition_squares));
+            // Board rendering and layout are shared by both modes.
+            .add_systems(Update, (sync_board, button_visuals, reposition_squares));
     }
 }
 
@@ -86,9 +100,9 @@ impl Plugin for ChessBoardPlugin {
 /// The authoritative game: position, the move that produced it (for the
 /// last-move highlight), and the SAN move history.
 #[derive(Resource)]
-struct Game {
-    board: Board,
-    last_move: Option<Move>,
+pub(crate) struct Game {
+    pub(crate) board: Board,
+    pub(crate) last_move: Option<Move>,
     history: Vec<String>,
 }
 
@@ -115,7 +129,7 @@ struct EngineSide(Option<ChessColor>);
 
 /// Which color sits at the bottom of the board.
 #[derive(Resource)]
-struct Perspective(ChessColor);
+pub(crate) struct Perspective(pub(crate) ChessColor);
 
 /// Index into [`DIFFICULTIES`] of the engine's current strength.
 #[derive(Resource)]
@@ -128,7 +142,7 @@ struct Promotion(Option<Vec<(Vec2, Move)>>);
 
 /// Set whenever the board view needs rebuilding from [`Game`].
 #[derive(Resource, Default)]
-struct NeedsRedraw(bool);
+pub(crate) struct NeedsRedraw(pub(crate) bool);
 
 /// Set to request a fresh game (New Game button or `R`); consumed by
 /// [`handle_new_game`]. A plain flag avoids Bevy's message API.
@@ -182,6 +196,11 @@ struct PromotionPicker;
 #[derive(Component)]
 struct StatusText;
 
+/// Marks all Play-mode UI (control bar + side panel) so it can be torn down
+/// when switching to Review mode.
+#[derive(Component)]
+struct PlayUi;
+
 /// Side-panel containers, rebuilt on each move.
 #[derive(Component)]
 struct MaterialText;
@@ -198,6 +217,7 @@ enum UiAction {
     PlayBlack,
     Flip,
     Difficulty(usize),
+    EnterReview,
 }
 
 // --- Setup ------------------------------------------------------------------
@@ -252,9 +272,6 @@ fn setup(
         Transform::from_xyz(BOARD_OFFSET_X, SQUARE_SIZE * 4.0 + 30.0 + BOARD_OFFSET_Y, Z_PIECE),
     ));
 
-    spawn_controls(&mut commands);
-    spawn_side_panel(&mut commands);
-
     let game = Game::new();
     spawn_pieces(&mut commands, &game.board, &assets, ChessColor::White);
 
@@ -266,6 +283,19 @@ fn setup(
     commands.insert_resource(EngineLink::spawn(DIFFICULTIES[DEFAULT_DIFFICULTY].1));
 }
 
+/// Spawn the Play-mode UI when entering Play (also on startup).
+fn enter_play(mut commands: Commands) {
+    spawn_controls(&mut commands);
+    spawn_side_panel(&mut commands);
+}
+
+/// Tear down the Play-mode UI when leaving Play.
+fn exit_play(mut commands: Commands, play_ui: Query<Entity, With<PlayUi>>) {
+    for entity in &play_ui {
+        commands.entity(entity).despawn();
+    }
+}
+
 /// Spawn the bottom control bar: a game-control row and a difficulty row.
 fn spawn_controls(commands: &mut Commands) {
     let game_row: Vec<(&str, UiAction, f32)> = vec![
@@ -273,6 +303,7 @@ fn spawn_controls(commands: &mut Commands) {
         ("Play White", UiAction::PlayWhite, 96.0),
         ("Play Black", UiAction::PlayBlack, 96.0),
         ("Flip", UiAction::Flip, 64.0),
+        ("Review Games", UiAction::EnterReview, 120.0),
     ];
     let level_row: Vec<(&str, UiAction, f32)> = DIFFICULTIES
         .iter()
@@ -281,7 +312,9 @@ fn spawn_controls(commands: &mut Commands) {
         .collect();
 
     commands
-        .spawn(Node {
+        .spawn((
+            PlayUi,
+            Node {
             width: Val::Percent(100.0),
             height: Val::Percent(100.0),
             position_type: PositionType::Absolute,
@@ -296,7 +329,8 @@ fn spawn_controls(commands: &mut Commands) {
                 ..default()
             },
             ..default()
-        })
+            },
+        ))
         .with_children(|root| {
             for entries in [game_row, level_row] {
                 root.spawn(Node {
@@ -350,6 +384,7 @@ fn spawn_side_panel(commands: &mut Commands) {
 
     commands
         .spawn((
+            PlayUi,
             Node {
                 position_type: PositionType::Absolute,
                 right: Val::Px(0.0),
@@ -424,6 +459,7 @@ fn handle_buttons(
     mut link: ResMut<EngineLink>,
     mut new_game: ResMut<NewGamePending>,
     mut redraw: ResMut<NeedsRedraw>,
+    mut next_mode: ResMut<NextState<AppMode>>,
 ) {
     for (interaction, action) in &buttons {
         if *interaction != Interaction::Pressed {
@@ -449,6 +485,7 @@ fn handle_buttons(
                 difficulty.0 = *index;
                 link.set_strength(DIFFICULTIES[*index].1);
             }
+            UiAction::EnterReview => next_mode.set(AppMode::Review),
         }
     }
 }
@@ -467,7 +504,9 @@ fn button_visuals(
             _ => false,
         };
         let (base, hover) = match action {
-            UiAction::NewGame => (Color::srgb(0.20, 0.38, 0.55), Color::srgb(0.27, 0.47, 0.66)),
+            UiAction::NewGame | UiAction::EnterReview => {
+                (Color::srgb(0.20, 0.38, 0.55), Color::srgb(0.27, 0.47, 0.66))
+            }
             _ => (Color::srgb(0.22, 0.22, 0.27), Color::srgb(0.30, 0.30, 0.37)),
         };
         background.0 = if selected {

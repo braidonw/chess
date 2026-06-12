@@ -1860,6 +1860,7 @@ dependencies = [
  "bevy",
  "chess-core",
  "engine",
+ "review",
 ]
 
 [[package]]

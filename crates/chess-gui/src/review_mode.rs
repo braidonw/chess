@@ -1,0 +1,763 @@
+//! Review mode: import games from Chess.com and walk through them with
+//! Stockfish analysis.
+//!
+//! Flow: type a username → fetch recent games → pick one → analyse it on a
+//! background thread (progress shown) → step through it on the board with an
+//! eval bar, per-move judgments, and the engine's better moves.
+//!
+//! The board itself is the shared one from `board_view`; we drive it by writing
+//! the current position into [`Game`] and flagging a redraw. All review UI
+//! lives in a right-hand panel that is rebuilt from [`ReviewState`] whenever it
+//! changes (flagged via [`PanelDirty`]).
+
+use bevy::prelude::*;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Mutex;
+use std::thread;
+
+use chess_core::{parse_pgn, Board, Color as ChessColor, Move};
+use engine::Stockfish;
+use review::{analyse_game, recent_games, ChessComGame, GameReview, Judgment};
+
+use crate::board_view::{AppMode, Game, NeedsRedraw, Perspective};
+
+/// Engine think-time per position when reviewing (ms). Lower = faster review.
+const ANALYSIS_MOVETIME_MS: u32 = 180;
+/// How many games to fetch, and how many move rows to show around the current.
+const GAMES_TO_FETCH: usize = 20;
+const MOVE_WINDOW: usize = 9;
+
+pub struct ReviewPlugin;
+
+impl Plugin for ReviewPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ReviewState>()
+            .init_resource::<Jobs>()
+            .init_resource::<PanelDirty>()
+            .add_systems(OnEnter(AppMode::Review), enter_review)
+            .add_systems(OnExit(AppMode::Review), exit_review)
+            .add_systems(
+                Update,
+                (
+                    text_input,
+                    handle_review_buttons,
+                    nav_keys,
+                    poll_fetch,
+                    poll_analysis,
+                    rebuild_panel,
+                )
+                    .run_if(in_state(AppMode::Review)),
+            );
+    }
+}
+
+// --- State ------------------------------------------------------------------
+
+/// Where the review flow currently is.
+enum Phase {
+    /// Typing a username.
+    Input,
+    /// Fetching the user's games.
+    Loading,
+    /// Choosing which game to review.
+    Picking,
+    /// Analysing the chosen game.
+    Analysing { done: usize, total: usize },
+    /// Stepping through an analysed game.
+    Walkthrough,
+    /// Something went wrong; show a message and let the user retry.
+    Error(String),
+}
+
+#[derive(Resource)]
+struct ReviewState {
+    phase: Phase,
+    username: String,
+    games: Vec<ChessComGame>,
+    /// Loaded game, once one is chosen:
+    title: String,
+    /// Which color the user played (orients the board).
+    user_color: ChessColor,
+    boards: Vec<Board>,
+    moves: Vec<Move>,
+    review: Option<GameReview>,
+    ply: usize,
+}
+
+impl Default for ReviewState {
+    fn default() -> ReviewState {
+        ReviewState {
+            phase: Phase::Input,
+            username: String::new(),
+            games: Vec::new(),
+            title: String::new(),
+            user_color: ChessColor::White,
+            boards: Vec::new(),
+            moves: Vec::new(),
+            review: None,
+            ply: 0,
+        }
+    }
+}
+
+impl ReviewState {
+    fn last_ply(&self) -> usize {
+        self.boards.len().saturating_sub(1)
+    }
+}
+
+/// Background fetch/analysis channels, polled each frame. `Mutex` makes the
+/// (`Send` but not `Sync`) receivers usable as a Bevy resource.
+#[derive(Resource, Default)]
+struct Jobs {
+    fetch: Option<Mutex<Receiver<Result<Vec<ChessComGame>, String>>>>,
+    analysis: Option<Mutex<Receiver<AnalysisMsg>>>,
+}
+
+enum AnalysisMsg {
+    Progress(usize, usize),
+    Done(Box<GameReview>),
+    Failed(String),
+}
+
+/// Set when the review panel needs rebuilding from [`ReviewState`].
+#[derive(Resource, Default)]
+struct PanelDirty(bool);
+
+// --- Components --------------------------------------------------------------
+
+#[derive(Component)]
+struct ReviewUi;
+#[derive(Component)]
+struct ReviewPanel;
+#[derive(Component)]
+struct BackButton;
+#[derive(Component)]
+struct LoadButton;
+#[derive(Component)]
+struct GameButton(usize);
+#[derive(Component)]
+struct NavButton(Nav);
+
+#[derive(Clone, Copy)]
+enum Nav {
+    Start,
+    Prev,
+    Next,
+    End,
+}
+
+// --- Enter / exit -----------------------------------------------------------
+
+fn enter_review(mut commands: Commands, mut dirty: ResMut<PanelDirty>) {
+    let root = commands
+        .spawn((
+            ReviewUi,
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Px(360.0),
+                height: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(8.0),
+                padding: UiRect::all(Val::Px(16.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.08, 0.08, 0.11, 0.94)),
+        ))
+        .id();
+
+    spawn_text(&mut commands, root, "Review games", 22.0, Color::srgb(0.86, 0.88, 0.93));
+
+    // Content container, rebuilt per phase; grows to fill the panel.
+    commands.spawn((
+        ReviewPanel,
+        Node {
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(6.0),
+            flex_grow: 1.0,
+            ..default()
+        },
+        ChildOf(root),
+    ));
+
+    let back = spawn_button(
+        &mut commands,
+        root,
+        "Back to Play",
+        BackButton,
+        130.0,
+        Color::srgb(0.20, 0.38, 0.55),
+    );
+    let _ = back;
+
+    dirty.0 = true;
+}
+
+fn exit_review(mut commands: Commands, review_ui: Query<Entity, With<ReviewUi>>) {
+    for entity in &review_ui {
+        commands.entity(entity).despawn();
+    }
+}
+
+// --- Input ------------------------------------------------------------------
+
+fn text_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut state: ResMut<ReviewState>,
+    mut jobs: ResMut<Jobs>,
+    mut dirty: ResMut<PanelDirty>,
+) {
+    if !matches!(state.phase, Phase::Input | Phase::Error(_)) {
+        return;
+    }
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    for key in keys.get_just_pressed() {
+        match key {
+            KeyCode::Backspace => {
+                state.username.pop();
+                dirty.0 = true;
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                if !state.username.trim().is_empty() {
+                    start_fetch(&mut state, &mut jobs);
+                    dirty.0 = true;
+                }
+            }
+            other => {
+                if let Some(c) = key_to_char(*other, shift) {
+                    if state.username.len() < 30 {
+                        state.username.push(c);
+                        dirty.0 = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn start_fetch(state: &mut ReviewState, jobs: &mut Jobs) {
+    let user = state.username.trim().to_string();
+    state.phase = Phase::Loading;
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let _ = tx.send(recent_games(&user, GAMES_TO_FETCH).map_err(|e| e.to_string()));
+    });
+    jobs.fetch = Some(Mutex::new(rx));
+}
+
+fn poll_fetch(mut state: ResMut<ReviewState>, mut jobs: ResMut<Jobs>, mut dirty: ResMut<PanelDirty>) {
+    let received = match &jobs.fetch {
+        Some(rx) => match rx.lock().expect("fetch mutex").try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("fetch failed".into())),
+        },
+        None => None,
+    };
+    if let Some(result) = received {
+        jobs.fetch = None;
+        match result {
+            Ok(games) => {
+                state.games = games;
+                state.phase = Phase::Picking;
+            }
+            Err(e) => state.phase = Phase::Error(e),
+        }
+        dirty.0 = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_review_buttons(
+    mut state: ResMut<ReviewState>,
+    mut jobs: ResMut<Jobs>,
+    mut dirty: ResMut<PanelDirty>,
+    mut next_mode: ResMut<NextState<AppMode>>,
+    mut game: ResMut<Game>,
+    mut redraw: ResMut<NeedsRedraw>,
+    mut perspective: ResMut<Perspective>,
+    back: Query<&Interaction, (Changed<Interaction>, With<BackButton>)>,
+    load: Query<&Interaction, (Changed<Interaction>, With<LoadButton>)>,
+    game_buttons: Query<(&Interaction, &GameButton), Changed<Interaction>>,
+    nav_buttons: Query<(&Interaction, &NavButton), Changed<Interaction>>,
+) {
+    if pressed(back.iter()) {
+        next_mode.set(AppMode::Play);
+        return;
+    }
+    if pressed(load.iter()) && !state.username.trim().is_empty() {
+        start_fetch(&mut state, &mut jobs);
+        dirty.0 = true;
+    }
+    for (interaction, button) in &game_buttons {
+        if *interaction == Interaction::Pressed {
+            start_analysis(button.0, &mut state, &mut jobs, &mut perspective);
+            show_ply(&state, &mut game, &mut redraw);
+            dirty.0 = true;
+        }
+    }
+    for (interaction, nav) in &nav_buttons {
+        if *interaction == Interaction::Pressed {
+            apply_nav(nav.0, &mut state);
+            show_ply(&state, &mut game, &mut redraw);
+            dirty.0 = true;
+        }
+    }
+}
+
+fn start_analysis(
+    index: usize,
+    state: &mut ReviewState,
+    jobs: &mut Jobs,
+    perspective: &mut Perspective,
+) {
+    let Some(chesscom) = state.games.get(index).cloned() else {
+        return;
+    };
+    let parsed = match parse_pgn(&chesscom.pgn) {
+        Ok(mut games) if !games.is_empty() => games.remove(0),
+        _ => {
+            state.phase = Phase::Error("could not parse that game".into());
+            return;
+        }
+    };
+    let start = match parsed.start_position() {
+        Ok(board) => board,
+        Err(e) => {
+            state.phase = Phase::Error(e.to_string());
+            return;
+        }
+    };
+
+    // Replay to capture every position.
+    let mut boards = vec![start];
+    let mut board = start;
+    for &mv in &parsed.moves {
+        board.make_move(mv);
+        boards.push(board);
+    }
+
+    // Orient the board to the side the user played.
+    let user = state.username.trim().to_lowercase();
+    state.user_color = if chesscom.black.to_lowercase() == user {
+        ChessColor::Black
+    } else {
+        ChessColor::White
+    };
+    perspective.0 = state.user_color;
+
+    state.title = format!(
+        "{} ({}) - {} ({})",
+        chesscom.white, chesscom.white_rating, chesscom.black, chesscom.black_rating
+    );
+    state.moves = parsed.moves.clone();
+    state.ply = 0;
+    state.review = None;
+    state.phase = Phase::Analysing {
+        done: 0,
+        total: boards.len(),
+    };
+    state.boards = boards;
+
+    // Analyse on a worker thread (a fresh full-strength engine), streaming
+    // progress and the final review back over a channel.
+    let moves = parsed.moves;
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let mut engine = match Stockfish::new() {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = tx.send(AnalysisMsg::Failed(e.to_string()));
+                return;
+            }
+        };
+        let progress_tx = tx.clone();
+        let result = analyse_game(&mut engine, start, &moves, ANALYSIS_MOVETIME_MS, |done, total| {
+            let _ = progress_tx.send(AnalysisMsg::Progress(done, total));
+        });
+        let _ = match result {
+            Ok(review) => tx.send(AnalysisMsg::Done(Box::new(review))),
+            Err(e) => tx.send(AnalysisMsg::Failed(e.to_string())),
+        };
+    });
+    jobs.analysis = Some(Mutex::new(rx));
+}
+
+fn poll_analysis(
+    mut state: ResMut<ReviewState>,
+    mut jobs: ResMut<Jobs>,
+    mut dirty: ResMut<PanelDirty>,
+) {
+    let mut messages = Vec::new();
+    if let Some(rx) = &jobs.analysis {
+        let guard = rx.lock().expect("analysis mutex");
+        loop {
+            match guard.try_recv() {
+                Ok(msg) => messages.push(msg),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+    for msg in messages {
+        match msg {
+            AnalysisMsg::Progress(done, total) => state.phase = Phase::Analysing { done, total },
+            AnalysisMsg::Done(review) => {
+                state.review = Some(*review);
+                state.phase = Phase::Walkthrough;
+                jobs.analysis = None;
+            }
+            AnalysisMsg::Failed(e) => {
+                state.phase = Phase::Error(e);
+                jobs.analysis = None;
+            }
+        }
+        dirty.0 = true;
+    }
+}
+
+fn nav_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut state: ResMut<ReviewState>,
+    mut game: ResMut<Game>,
+    mut redraw: ResMut<NeedsRedraw>,
+    mut dirty: ResMut<PanelDirty>,
+) {
+    if !matches!(state.phase, Phase::Walkthrough) {
+        return;
+    }
+    let nav = if keys.just_pressed(KeyCode::ArrowRight) {
+        Some(Nav::Next)
+    } else if keys.just_pressed(KeyCode::ArrowLeft) {
+        Some(Nav::Prev)
+    } else if keys.just_pressed(KeyCode::Home) {
+        Some(Nav::Start)
+    } else if keys.just_pressed(KeyCode::End) {
+        Some(Nav::End)
+    } else {
+        None
+    };
+    if let Some(nav) = nav {
+        apply_nav(nav, &mut state);
+        show_ply(&state, &mut game, &mut redraw);
+        dirty.0 = true;
+    }
+}
+
+fn apply_nav(nav: Nav, state: &mut ReviewState) {
+    let last = state.last_ply();
+    state.ply = match nav {
+        Nav::Start => 0,
+        Nav::Prev => state.ply.saturating_sub(1),
+        Nav::Next => (state.ply + 1).min(last),
+        Nav::End => last,
+    };
+}
+
+/// Write the current ply's position onto the shared board.
+fn show_ply(state: &ReviewState, game: &mut Game, redraw: &mut NeedsRedraw) {
+    if let Some(board) = state.boards.get(state.ply) {
+        game.board = *board;
+        game.last_move = state.ply.checked_sub(1).and_then(|i| state.moves.get(i).copied());
+        redraw.0 = true;
+    }
+}
+
+// --- Panel UI ---------------------------------------------------------------
+
+fn rebuild_panel(
+    mut commands: Commands,
+    mut dirty: ResMut<PanelDirty>,
+    state: Res<ReviewState>,
+    panel: Query<Entity, With<ReviewPanel>>,
+    children: Query<&Children>,
+) {
+    if !dirty.0 {
+        return;
+    }
+    dirty.0 = false;
+    let Ok(panel) = panel.single() else {
+        return;
+    };
+    if let Ok(kids) = children.get(panel) {
+        for &child in kids {
+            commands.entity(child).despawn();
+        }
+    }
+
+    match &state.phase {
+        Phase::Input => build_input(&mut commands, panel, &state),
+        Phase::Loading => {
+            spawn_text(&mut commands, panel, "Fetching games...", 16.0, TEXT);
+        }
+        Phase::Picking => build_picker(&mut commands, panel, &state),
+        Phase::Analysing { done, total } => {
+            spawn_text(&mut commands, panel, &state.title, 14.0, MUTED);
+            spawn_text(
+                &mut commands,
+                panel,
+                &format!("Analysing... {done}/{total}"),
+                16.0,
+                TEXT,
+            );
+        }
+        Phase::Walkthrough => build_walkthrough(&mut commands, panel, &state),
+        Phase::Error(e) => {
+            spawn_text(&mut commands, panel, &format!("Error: {e}"), 15.0, BAD);
+            spawn_text(&mut commands, panel, "Edit the name and press Enter.", 13.0, MUTED);
+            build_input(&mut commands, panel, &state);
+        }
+    }
+}
+
+fn build_input(commands: &mut Commands, panel: Entity, state: &ReviewState) {
+    spawn_text(commands, panel, "Chess.com username:", 15.0, MUTED);
+    let shown = if state.username.is_empty() {
+        "_".to_string()
+    } else {
+        format!("{}_", state.username)
+    };
+    spawn_text(commands, panel, &shown, 20.0, TEXT);
+    spawn_button(commands, panel, "Load", LoadButton, 90.0, ACCENT);
+    spawn_text(commands, panel, "(or press Enter)", 12.0, MUTED);
+}
+
+fn build_picker(commands: &mut Commands, panel: Entity, state: &ReviewState) {
+    spawn_text(
+        commands,
+        panel,
+        &format!("{} games - pick one:", state.games.len()),
+        15.0,
+        MUTED,
+    );
+    for (i, g) in state.games.iter().enumerate() {
+        let label = format!(
+            "{} {} vs {}",
+            short_class(&g.time_class),
+            g.white,
+            g.black
+        );
+        spawn_button(commands, panel, &label, GameButton(i), 320.0, Color::srgb(0.20, 0.22, 0.27));
+    }
+}
+
+fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState) {
+    let Some(review) = &state.review else {
+        return;
+    };
+
+    spawn_text(commands, panel, &state.title, 14.0, MUTED);
+
+    // Eval readout + bar (white advantage).
+    let eval = review.evals_white.get(state.ply).copied().unwrap_or(0);
+    spawn_text(commands, panel, &format!("Eval: {}", fmt_eval(eval)), 16.0, TEXT);
+    spawn_eval_bar(commands, panel, white_fraction(eval));
+
+    // The move that produced the current position, with its judgment.
+    if state.ply > 0 {
+        if let Some(m) = review.moves.get(state.ply - 1) {
+            let color = judgment_color(m.judgment);
+            spawn_text(
+                commands,
+                panel,
+                &format!("{}  -  {}", m.san, m.judgment.label()),
+                16.0,
+                color,
+            );
+            if !matches!(m.judgment, Judgment::Best | Judgment::Good) {
+                if let Some(best) = &m.best_san {
+                    spawn_text(
+                        commands,
+                        panel,
+                        &format!("Best was {best} (lost {:.1})", m.centipawn_loss as f32 / 100.0),
+                        13.0,
+                        MUTED,
+                    );
+                }
+            }
+        }
+    } else {
+        spawn_text(commands, panel, "Starting position", 15.0, MUTED);
+    }
+
+    // Move list windowed around the current move.
+    let current = state.ply.saturating_sub(1);
+    let start = current.saturating_sub(MOVE_WINDOW);
+    let end = (current + MOVE_WINDOW + 1).min(review.moves.len());
+    for i in start..end {
+        let m = &review.moves[i];
+        let number = i / 2 + 1;
+        let dots = if i % 2 == 0 { "." } else { "..." };
+        let prefix = if i % 2 == 0 { format!("{number}{dots}") } else { format!("{number}{dots}") };
+        let text = format!("{prefix} {}  {}", m.san, judgment_tag(m.judgment));
+        let color = if i + 1 == state.ply {
+            Color::srgb(1.0, 1.0, 1.0)
+        } else {
+            judgment_color(m.judgment)
+        };
+        spawn_text(commands, panel, &text, 14.0, color);
+    }
+
+    // Navigation row.
+    let nav_row = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(6.0),
+                margin: UiRect::top(Val::Px(8.0)),
+                ..default()
+            },
+            ChildOf(panel),
+        ))
+        .id();
+    spawn_button(commands, nav_row, "|<", NavButton(Nav::Start), 44.0, NAVCOL);
+    spawn_button(commands, nav_row, "<", NavButton(Nav::Prev), 44.0, NAVCOL);
+    spawn_button(commands, nav_row, ">", NavButton(Nav::Next), 44.0, NAVCOL);
+    spawn_button(commands, nav_row, ">|", NavButton(Nav::End), 44.0, NAVCOL);
+    spawn_text(commands, panel, "(arrow keys work too)", 12.0, MUTED);
+}
+
+fn spawn_eval_bar(commands: &mut Commands, parent: Entity, white_fraction: f32) {
+    let bar = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Px(14.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.12, 0.12, 0.14)),
+            ChildOf(parent),
+        ))
+        .id();
+    commands.spawn((
+        Node {
+            width: Val::Percent(white_fraction * 100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        BackgroundColor(Color::srgb(0.92, 0.92, 0.94)),
+        ChildOf(bar),
+    ));
+}
+
+// --- Small helpers ----------------------------------------------------------
+
+const TEXT: Color = Color::srgb(0.88, 0.89, 0.92);
+const MUTED: Color = Color::srgb(0.62, 0.64, 0.70);
+const ACCENT: Color = Color::srgb(0.20, 0.38, 0.55);
+const NAVCOL: Color = Color::srgb(0.24, 0.26, 0.32);
+const BAD: Color = Color::srgb(0.86, 0.34, 0.34);
+
+fn pressed<'a>(mut interactions: impl Iterator<Item = &'a Interaction>) -> bool {
+    interactions.any(|i| *i == Interaction::Pressed)
+}
+
+fn spawn_text(commands: &mut Commands, parent: Entity, text: &str, size: f32, color: Color) -> Entity {
+    commands
+        .spawn((
+            Text::new(text.to_string()),
+            TextFont {
+                font_size: size,
+                ..default()
+            },
+            TextColor(color),
+            ChildOf(parent),
+        ))
+        .id()
+}
+
+fn spawn_button<M: Bundle>(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    marker: M,
+    width: f32,
+    color: Color,
+) -> Entity {
+    let button = commands
+        .spawn((
+            Button,
+            Interaction::default(),
+            marker,
+            Node {
+                width: Val::Px(width),
+                height: Val::Px(32.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                margin: UiRect::vertical(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(color),
+            ChildOf(parent),
+        ))
+        .id();
+    spawn_text(commands, button, label, 14.0, TEXT);
+    button
+}
+
+fn judgment_color(j: Judgment) -> Color {
+    match j {
+        Judgment::Best => Color::srgb(0.40, 0.74, 0.46),
+        Judgment::Good => Color::srgb(0.72, 0.76, 0.72),
+        Judgment::Inaccuracy => Color::srgb(0.88, 0.78, 0.34),
+        Judgment::Mistake => Color::srgb(0.92, 0.58, 0.27),
+        Judgment::Blunder => Color::srgb(0.88, 0.34, 0.34),
+    }
+}
+
+fn judgment_tag(j: Judgment) -> &'static str {
+    match j {
+        Judgment::Best => "",
+        Judgment::Good => "",
+        Judgment::Inaccuracy => "?!",
+        Judgment::Mistake => "?",
+        Judgment::Blunder => "??",
+    }
+}
+
+fn fmt_eval(white_cp: i32) -> String {
+    if white_cp.abs() >= 90_000 {
+        let plies = (100_000 - white_cp.abs()).max(0);
+        let moves = (plies + 1) / 2;
+        let sign = if white_cp > 0 { "+" } else { "-" };
+        format!("{sign}M{moves}")
+    } else {
+        format!("{:+.2}", white_cp as f32 / 100.0)
+    }
+}
+
+/// White win fraction (0..1) for the eval bar, via a logistic of the eval.
+fn white_fraction(white_cp: i32) -> f32 {
+    let cp = (white_cp.clamp(-2000, 2000)) as f32;
+    1.0 / (1.0 + 10f32.powf(-cp / 400.0))
+}
+
+fn short_class(time_class: &str) -> &str {
+    match time_class {
+        "bullet" => "[bul]",
+        "blitz" => "[blz]",
+        "rapid" => "[rpd]",
+        "daily" => "[day]",
+        _ => "[?]",
+    }
+}
+
+fn key_to_char(key: KeyCode, shift: bool) -> Option<char> {
+    let name = format!("{key:?}");
+    if let Some(letter) = name.strip_prefix("Key") {
+        if letter.len() == 1 {
+            return letter.chars().next().map(|c| c.to_ascii_lowercase());
+        }
+    }
+    if let Some(digit) = name.strip_prefix("Digit") {
+        if digit.len() == 1 {
+            return digit.chars().next();
+        }
+    }
+    match key {
+        KeyCode::Minus => Some(if shift { '_' } else { '-' }),
+        _ => None,
+    }
+}

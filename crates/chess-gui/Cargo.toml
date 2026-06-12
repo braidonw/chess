@@ -8,3 +8,4 @@ license.workspace = true
 bevy = "0.18.1"
 chess-core = { path = "../chess-core" }
 engine = { path = "../engine" }
+review = { path = "../review" }

@@ -6,6 +6,7 @@
 //! engine analysis and game review onto.
 
 mod board_view;
+mod review_mode;
 mod stockfish;
 
 use bevy::prelude::*;
@@ -26,5 +27,6 @@ fn main() {
         // A calm dark backdrop so the board pops.
         .insert_resource(ClearColor(Color::srgb(0.10, 0.10, 0.12)))
         .add_plugins(board_view::ChessBoardPlugin)
+        .add_plugins(review_mode::ReviewPlugin)
         .run();
 }
