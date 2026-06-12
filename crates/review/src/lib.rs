@@ -5,8 +5,10 @@
 //! - [`analysis`] runs Stockfish over a game to judge each move (blunder /
 //!   mistake / inaccuracy / good / best) by centipawn loss.
 
+pub mod aggregate;
 pub mod analysis;
 pub mod chesscom;
 
+pub use aggregate::{build_report, GameMeta, Outcome, Phase, PlayerMove, PlayerReport};
 pub use analysis::{analyse_game, GameReview, Judgment, MoveReview};
 pub use chesscom::{recent_games, ChessComGame, FetchError};
