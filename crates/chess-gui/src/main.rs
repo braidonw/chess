@@ -6,8 +6,10 @@
 //! engine analysis and game review onto.
 
 mod board_view;
+mod puzzle_mode;
 mod review_mode;
 mod stockfish;
+mod ui;
 
 use bevy::prelude::*;
 use bevy::window::WindowResolution;
@@ -28,5 +30,6 @@ fn main() {
         .insert_resource(ClearColor(Color::srgb(0.10, 0.10, 0.12)))
         .add_plugins(board_view::ChessBoardPlugin)
         .add_plugins(review_mode::ReviewPlugin)
+        .add_plugins(puzzle_mode::PuzzlePlugin)
         .run();
 }

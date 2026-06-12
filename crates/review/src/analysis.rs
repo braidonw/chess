@@ -38,6 +38,8 @@ pub struct MoveReview {
     pub played_uci: String,
     /// Engine's preferred move at this position, in SAN (if any).
     pub best_san: Option<String>,
+    /// Engine's preferred move in UCI form (for matching against user input).
+    pub best_uci: Option<String>,
     pub judgment: Judgment,
     pub centipawn_loss: i32,
     /// White-POV evaluation *after* the move, for an eval bar/graph.
@@ -124,6 +126,7 @@ pub fn analyse_game(
             san: sans[i].clone(),
             played_uci,
             best_san,
+            best_uci: best_uci[i].clone(),
             judgment: judge(loss, played_is_best),
             centipawn_loss: loss,
             eval_white: evals_white[i + 1],

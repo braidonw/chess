@@ -49,6 +49,8 @@ pub struct PlayerMove {
     pub phase: Phase,
     pub san: String,
     pub best_san: Option<String>,
+    /// Engine's best move in UCI form — the puzzle solution.
+    pub best_uci: Option<String>,
     pub judgment: Judgment,
     pub centipawn_loss: i32,
     /// FEN of the position the move was played from — a ready-made puzzle.
@@ -139,6 +141,7 @@ pub fn build_report(
                     phase: phase_of(&board),
                     san: move_review.san.clone(),
                     best_san: move_review.best_san.clone(),
+                    best_uci: move_review.best_uci.clone(),
                     judgment: move_review.judgment,
                     centipawn_loss: move_review.centipawn_loss,
                     fen_before: board.to_fen(),

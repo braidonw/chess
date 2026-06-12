@@ -60,6 +60,7 @@ pub(crate) enum AppMode {
     #[default]
     Play,
     Review,
+    Puzzle,
 }
 
 pub struct ChessBoardPlugin;
@@ -178,7 +179,7 @@ struct BoardSquare(Square);
 
 /// A rendered piece.
 #[derive(Component)]
-struct PieceView;
+pub(crate) struct PieceView;
 
 /// A transient legal-move dot, despawned on drop.
 #[derive(Component)]
@@ -218,6 +219,7 @@ enum UiAction {
     Flip,
     Difficulty(usize),
     EnterReview,
+    EnterPuzzles,
 }
 
 // --- Setup ------------------------------------------------------------------
@@ -304,6 +306,7 @@ fn spawn_controls(commands: &mut Commands) {
         ("Play Black", UiAction::PlayBlack, 96.0),
         ("Flip", UiAction::Flip, 64.0),
         ("Review Games", UiAction::EnterReview, 120.0),
+        ("Puzzles", UiAction::EnterPuzzles, 80.0),
     ];
     let level_row: Vec<(&str, UiAction, f32)> = DIFFICULTIES
         .iter()
@@ -486,6 +489,7 @@ fn handle_buttons(
                 link.set_strength(DIFFICULTIES[*index].1);
             }
             UiAction::EnterReview => next_mode.set(AppMode::Review),
+            UiAction::EnterPuzzles => next_mode.set(AppMode::Puzzle),
         }
     }
 }
@@ -504,7 +508,7 @@ fn button_visuals(
             _ => false,
         };
         let (base, hover) = match action {
-            UiAction::NewGame | UiAction::EnterReview => {
+            UiAction::NewGame | UiAction::EnterReview | UiAction::EnterPuzzles => {
                 (Color::srgb(0.20, 0.38, 0.55), Color::srgb(0.27, 0.47, 0.66))
             }
             _ => (Color::srgb(0.22, 0.22, 0.27), Color::srgb(0.30, 0.30, 0.37)),
@@ -1029,7 +1033,7 @@ fn color_name(color: ChessColor) -> &'static str {
 }
 
 /// World-space center of a square, given which color is at the bottom.
-fn square_center(square: Square, perspective: ChessColor) -> (f32, f32) {
+pub(crate) fn square_center(square: Square, perspective: ChessColor) -> (f32, f32) {
     let (file_i, rank_i) = match perspective {
         ChessColor::White => (square.file() as f32, square.rank() as f32),
         ChessColor::Black => (7.0 - square.file() as f32, 7.0 - square.rank() as f32),
@@ -1040,7 +1044,7 @@ fn square_center(square: Square, perspective: ChessColor) -> (f32, f32) {
 }
 
 /// Which square (if any) a world-space point falls in, given the perspective.
-fn square_at(pos: Vec2, perspective: ChessColor) -> Option<Square> {
+pub(crate) fn square_at(pos: Vec2, perspective: ChessColor) -> Option<Square> {
     let fx = ((pos.x - BOARD_OFFSET_X) / SQUARE_SIZE + 4.0).floor();
     let fy = ((pos.y - BOARD_OFFSET_Y) / SQUARE_SIZE + 4.0).floor();
     if !(0.0..8.0).contains(&fx) || !(0.0..8.0).contains(&fy) {
@@ -1053,7 +1057,7 @@ fn square_at(pos: Vec2, perspective: ChessColor) -> Option<Square> {
     Some(Square::from_file_rank(file, rank))
 }
 
-fn cursor_world_position(
+pub(crate) fn cursor_world_position(
     windows: &Query<&Window, With<PrimaryWindow>>,
     cameras: &Query<(&Camera, &GlobalTransform)>,
 ) -> Option<Vec2> {

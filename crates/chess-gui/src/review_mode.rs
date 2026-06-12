@@ -20,6 +20,7 @@ use engine::Stockfish;
 use review::{analyse_game, recent_games, ChessComGame, GameReview, Judgment};
 
 use crate::board_view::{AppMode, Game, NeedsRedraw, Perspective};
+use crate::ui::{any_pressed as pressed, spawn_button, spawn_text, ACCENT, BAD, MUTED, PANEL_BG, TEXT};
 
 /// Engine think-time per position when reviewing (ms). Lower = faster review.
 const ANALYSIS_MOVETIME_MS: u32 = 180;
@@ -164,7 +165,7 @@ fn enter_review(mut commands: Commands, mut dirty: ResMut<PanelDirty>) {
                 padding: UiRect::all(Val::Px(16.0)),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.08, 0.08, 0.11, 0.94)),
+            BackgroundColor(PANEL_BG),
         ))
         .id();
 
@@ -644,58 +645,7 @@ fn spawn_eval_bar(commands: &mut Commands, parent: Entity, white_fraction: f32) 
 
 // --- Small helpers ----------------------------------------------------------
 
-const TEXT: Color = Color::srgb(0.88, 0.89, 0.92);
-const MUTED: Color = Color::srgb(0.62, 0.64, 0.70);
-const ACCENT: Color = Color::srgb(0.20, 0.38, 0.55);
 const NAVCOL: Color = Color::srgb(0.24, 0.26, 0.32);
-const BAD: Color = Color::srgb(0.86, 0.34, 0.34);
-
-fn pressed<'a>(mut interactions: impl Iterator<Item = &'a Interaction>) -> bool {
-    interactions.any(|i| *i == Interaction::Pressed)
-}
-
-fn spawn_text(commands: &mut Commands, parent: Entity, text: &str, size: f32, color: Color) -> Entity {
-    commands
-        .spawn((
-            Text::new(text.to_string()),
-            TextFont {
-                font_size: size,
-                ..default()
-            },
-            TextColor(color),
-            ChildOf(parent),
-        ))
-        .id()
-}
-
-fn spawn_button<M: Bundle>(
-    commands: &mut Commands,
-    parent: Entity,
-    label: &str,
-    marker: M,
-    width: f32,
-    color: Color,
-) -> Entity {
-    let button = commands
-        .spawn((
-            Button,
-            Interaction::default(),
-            marker,
-            Node {
-                width: Val::Px(width),
-                height: Val::Px(32.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                margin: UiRect::vertical(Val::Px(1.0)),
-                ..default()
-            },
-            BackgroundColor(color),
-            ChildOf(parent),
-        ))
-        .id();
-    spawn_text(commands, button, label, 14.0, TEXT);
-    button
-}
 
 fn judgment_color(j: Judgment) -> Color {
     match j {
