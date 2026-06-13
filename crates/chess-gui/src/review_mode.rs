@@ -20,7 +20,9 @@ use engine::Stockfish;
 use review::{analyse_game, explain_move, recent_games, ChessComGame, GameReview, Judgment, MoveContext};
 
 use crate::board_view::{AppMode, Game, NeedsRedraw, Perspective};
-use crate::ui::{any_pressed as pressed, spawn_button, spawn_text, ACCENT, BAD, MUTED, PANEL_BG, TEXT};
+use crate::ui::{
+    any_pressed as pressed, spawn_button, spawn_text, ACCENT, BAD, GOOD, MUTED, PANEL_BG, TEXT,
+};
 
 /// Engine think-time per position when reviewing (ms). Lower = faster review.
 const ANALYSIS_MOVETIME_MS: u32 = 180;
@@ -695,12 +697,18 @@ fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState
                 color,
             );
             if !matches!(m.judgment, Judgment::Best | Judgment::Good) {
-                if let Some(best) = &m.best_san {
+                // Show the engine's better move and its continuation.
+                let line = match state.boards.get(state.ply - 1) {
+                    Some(board) if !m.best_line.is_empty() => format_pv(board, &m.best_line),
+                    _ => m.best_san.clone().unwrap_or_default(),
+                };
+                if !line.is_empty() {
+                    spawn_text(commands, panel, &format!("Better: {line}"), 14.0, GOOD);
                     spawn_text(
                         commands,
                         panel,
-                        &format!("Best was {best} (lost {:.1})", m.centipawn_loss as f32 / 100.0),
-                        13.0,
+                        &format!("(your move lost {:.1})", m.centipawn_loss as f32 / 100.0),
+                        12.0,
                         MUTED,
                     );
                 }
@@ -765,6 +773,29 @@ fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState
     spawn_text(commands, panel, "(arrow keys work too)", 12.0, MUTED);
 
     spawn_button(commands, panel, "Pick another game", RePickButton, 170.0, ACCENT);
+}
+
+/// Format a SAN line with move numbers, starting from `start`, e.g.
+/// "12.Bb5 a6 13.Bxc6 dxc6".
+fn format_pv(start: &Board, line: &[String]) -> String {
+    let mut out = String::new();
+    let mut number = start.fullmove_number;
+    let mut white_to_move = start.side_to_move == ChessColor::White;
+    for (i, san) in line.iter().enumerate() {
+        if white_to_move {
+            out.push_str(&format!("{number}.{san} "));
+        } else {
+            // A line that opens with Black's move needs the "12..." marker.
+            if i == 0 {
+                out.push_str(&format!("{number}...{san} "));
+            } else {
+                out.push_str(&format!("{san} "));
+            }
+            number += 1;
+        }
+        white_to_move = !white_to_move;
+    }
+    out.trim_end().to_string()
 }
 
 fn spawn_eval_bar(commands: &mut Commands, parent: Entity, white_fraction: f32) {

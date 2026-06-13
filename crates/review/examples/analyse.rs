@@ -49,6 +49,9 @@ fn main() {
             if let Some(best) = &m.best_san {
                 line.push_str(&format!("  (best: {best}, lost {}cp)", m.centipawn_loss));
             }
+            if !m.best_line.is_empty() {
+                line.push_str(&format!("  line: {}", m.best_line.join(" ")));
+            }
         }
         println!("{line}");
     }
