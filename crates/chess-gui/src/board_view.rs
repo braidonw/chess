@@ -408,7 +408,7 @@ fn spawn_controls(commands: &mut Commands) {
                             Interaction::default(),
                             Node {
                                 width: Val::Px(width),
-                                height: Val::Px(24.0),
+                                height: Val::Px(30.0),
                                 justify_content: JustifyContent::Center,
                                 align_items: AlignItems::Center,
                                 ..default()
@@ -419,7 +419,7 @@ fn spawn_controls(commands: &mut Commands) {
                         .with_child((
                             Text::new(label),
                             TextFont {
-                                font_size: 11.0,
+                                font_size: 12.0,
                                 ..default()
                             },
                             TextColor(Color::srgb(0.92, 0.92, 0.95)),
