@@ -30,6 +30,8 @@ pub struct Analysis {
     pub score: Score,
     /// Best move in UCI form, or `None` at a terminal position.
     pub best_move: Option<String>,
+    /// The principal variation (the engine's expected best line) in UCI moves.
+    pub pv: Vec<String>,
 }
 
 /// A running UCI engine process.
@@ -128,15 +130,23 @@ impl Stockfish {
         self.send(&format!("position fen {fen}"))?;
         self.send(&format!("go movetime {movetime_ms}"))?;
         let mut score = Score::Cp(0);
+        let mut pv = Vec::new();
         loop {
             let line = self.read_line()?;
             if let Some(parsed) = parse_score(&line) {
                 score = parsed;
             }
+            if let Some(line_pv) = parse_pv(&line) {
+                pv = line_pv;
+            }
             if let Some(rest) = line.strip_prefix("bestmove ") {
                 let token = rest.split_whitespace().next().unwrap_or("(none)");
                 let best_move = (token != "(none)").then(|| token.to_string());
-                return Ok(Analysis { score, best_move });
+                return Ok(Analysis {
+                    score,
+                    best_move,
+                    pv,
+                });
             }
         }
     }
@@ -196,6 +206,15 @@ impl Drop for Stockfish {
         let _ = self.send("quit");
         let _ = self.child.wait();
     }
+}
+
+/// Pull the principal variation (UCI moves after the `pv` token) from an
+/// `info ... pv e2e4 e7e5 ...` line.
+fn parse_pv(line: &str) -> Option<Vec<String>> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let i = tokens.iter().position(|&t| t == "pv")?;
+    let moves: Vec<String> = tokens[i + 1..].iter().map(|s| s.to_string()).collect();
+    (!moves.is_empty()).then_some(moves)
 }
 
 /// Pull a `Score` out of an `info ... score cp N` / `score mate N` line.

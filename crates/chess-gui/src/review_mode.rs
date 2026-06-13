@@ -17,7 +17,7 @@ use std::thread;
 
 use chess_core::{parse_pgn, Board, Color as ChessColor, Move};
 use engine::Stockfish;
-use review::{analyse_game, recent_games, ChessComGame, GameReview, Judgment};
+use review::{analyse_game, explain_move, recent_games, ChessComGame, GameReview, Judgment, MoveContext};
 
 use crate::board_view::{AppMode, Game, NeedsRedraw, Perspective};
 use crate::ui::{any_pressed as pressed, spawn_button, spawn_text, ACCENT, BAD, MUTED, PANEL_BG, TEXT};
@@ -27,6 +27,8 @@ const ANALYSIS_MOVETIME_MS: u32 = 180;
 /// How many games to fetch, and how many move rows to show around the current.
 const GAMES_TO_FETCH: usize = 20;
 const MOVE_WINDOW: usize = 9;
+/// Claude model used for move explanations.
+const EXPLAIN_MODEL: &str = "claude-opus-4-8";
 
 pub struct ReviewPlugin;
 
@@ -45,6 +47,7 @@ impl Plugin for ReviewPlugin {
                     nav_keys,
                     poll_fetch,
                     poll_analysis,
+                    poll_explanation,
                     rebuild_panel,
                 )
                     .run_if(in_state(AppMode::Review)),
@@ -83,6 +86,16 @@ struct ReviewState {
     moves: Vec<Move>,
     review: Option<GameReview>,
     ply: usize,
+    /// AI explanation of the current move (reset when the ply changes).
+    explanation: Explanation,
+}
+
+/// State of the on-demand AI explanation for the current move.
+enum Explanation {
+    Idle,
+    Loading,
+    Ready(String),
+    Failed(String),
 }
 
 impl Default for ReviewState {
@@ -97,6 +110,7 @@ impl Default for ReviewState {
             moves: Vec::new(),
             review: None,
             ply: 0,
+            explanation: Explanation::Idle,
         }
     }
 }
@@ -113,6 +127,7 @@ impl ReviewState {
 struct Jobs {
     fetch: Option<Mutex<Receiver<Result<Vec<ChessComGame>, String>>>>,
     analysis: Option<Mutex<Receiver<AnalysisMsg>>>,
+    explain: Option<Mutex<Receiver<Result<String, String>>>>,
 }
 
 enum AnalysisMsg {
@@ -139,6 +154,8 @@ struct LoadButton;
 struct GameButton(usize);
 #[derive(Component)]
 struct NavButton(Nav);
+#[derive(Component)]
+struct ExplainButton;
 
 #[derive(Clone, Copy)]
 enum Nav {
@@ -283,10 +300,15 @@ fn handle_review_buttons(
     load: Query<&Interaction, (Changed<Interaction>, With<LoadButton>)>,
     game_buttons: Query<(&Interaction, &GameButton), Changed<Interaction>>,
     nav_buttons: Query<(&Interaction, &NavButton), Changed<Interaction>>,
+    explain: Query<&Interaction, (Changed<Interaction>, With<ExplainButton>)>,
 ) {
     if pressed(back.iter()) {
         next_mode.set(AppMode::Play);
         return;
+    }
+    if pressed(explain.iter()) {
+        start_explanation(&mut state, &mut jobs);
+        dirty.0 = true;
     }
     if pressed(load.iter()) && !state.username.trim().is_empty() {
         start_fetch(&mut state, &mut jobs);
@@ -356,6 +378,7 @@ fn start_analysis(
     state.moves = parsed.moves.clone();
     state.ply = 0;
     state.review = None;
+    state.explanation = Explanation::Idle;
     state.phase = Phase::Analysing {
         done: 0,
         total: boards.len(),
@@ -419,6 +442,70 @@ fn poll_analysis(
     }
 }
 
+/// Kick off an AI explanation of the current move on a worker thread.
+fn start_explanation(state: &mut ReviewState, jobs: &mut Jobs) {
+    if !matches!(state.explanation, Explanation::Idle | Explanation::Failed(_)) {
+        return;
+    }
+    let Some(review) = &state.review else {
+        return;
+    };
+    // The move that produced the current position is at index ply - 1.
+    let Some(index) = state.ply.checked_sub(1) else {
+        return;
+    };
+    let (Some(mr), Some(board)) = (review.moves.get(index), state.boards.get(index)) else {
+        return;
+    };
+
+    let side = if board.side_to_move == ChessColor::White { "White" } else { "Black" };
+    let ctx = MoveContext {
+        fen: board.to_fen(),
+        side_to_move: side.to_string(),
+        played_san: mr.san.clone(),
+        // White-POV evals: before the move (best achievable) and after it.
+        played_eval: fmt_eval(review.evals_white.get(index + 1).copied().unwrap_or(0)),
+        best_san: mr.best_san.clone().unwrap_or_else(|| "—".to_string()),
+        best_line: if mr.best_line.is_empty() {
+            mr.best_san.clone().unwrap_or_default()
+        } else {
+            mr.best_line.join(" ")
+        },
+        best_eval: fmt_eval(review.evals_white.get(index).copied().unwrap_or(0)),
+    };
+
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let result = explain_move(EXPLAIN_MODEL, &ctx).map_err(|e| e.to_string());
+        let _ = tx.send(result);
+    });
+    jobs.explain = Some(Mutex::new(rx));
+    state.explanation = Explanation::Loading;
+}
+
+fn poll_explanation(
+    mut state: ResMut<ReviewState>,
+    mut jobs: ResMut<Jobs>,
+    mut dirty: ResMut<PanelDirty>,
+) {
+    let received = match &jobs.explain {
+        Some(rx) => match rx.lock().expect("explain mutex").try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("explanation thread stopped".into())),
+        },
+        None => None,
+    };
+    if let Some(result) = received {
+        jobs.explain = None;
+        state.explanation = match result {
+            Ok(text) => Explanation::Ready(text),
+            Err(e) => Explanation::Failed(e),
+        };
+        dirty.0 = true;
+    }
+}
+
 fn nav_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut state: ResMut<ReviewState>,
@@ -455,6 +542,8 @@ fn apply_nav(nav: Nav, state: &mut ReviewState) {
         Nav::Next => (state.ply + 1).min(last),
         Nav::End => last,
     };
+    // The explanation is per-move; clear it when we move.
+    state.explanation = Explanation::Idle;
 }
 
 /// Write the current ply's position onto the shared board.
@@ -577,6 +666,24 @@ fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState
                         MUTED,
                     );
                 }
+            }
+        }
+
+        // On-demand AI explanation of this move.
+        const EXPLAIN_COL: Color = Color::srgb(0.34, 0.28, 0.50);
+        match &state.explanation {
+            Explanation::Idle => {
+                spawn_button(commands, panel, "Explain (AI)", ExplainButton, 130.0, EXPLAIN_COL);
+            }
+            Explanation::Loading => {
+                spawn_text(commands, panel, "Asking Claude...", 14.0, MUTED);
+            }
+            Explanation::Ready(text) => {
+                spawn_text(commands, panel, text, 14.0, Color::srgb(0.80, 0.84, 0.92));
+            }
+            Explanation::Failed(e) => {
+                spawn_text(commands, panel, &format!("Explain failed: {e}"), 13.0, BAD);
+                spawn_button(commands, panel, "Retry", ExplainButton, 90.0, EXPLAIN_COL);
             }
         }
     } else {

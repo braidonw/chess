@@ -40,6 +40,10 @@ pub struct MoveReview {
     pub best_san: Option<String>,
     /// Engine's preferred move in UCI form (for matching against user input).
     pub best_uci: Option<String>,
+    /// The engine's recommended continuation in SAN from the position before
+    /// this move (its first entry corresponds to `best_san`). Used to explain
+    /// why the engine's move is better.
+    pub best_line: Vec<String>,
     pub judgment: Judgment,
     pub centipawn_loss: i32,
     /// White-POV evaluation *after* the move, for an eval bar/graph.
@@ -83,6 +87,7 @@ pub fn analyse_game(
     let total = boards.len();
     let mut evals_white = Vec::with_capacity(total);
     let mut best_uci = Vec::with_capacity(total);
+    let mut pvs: Vec<Vec<String>> = Vec::with_capacity(total);
     for (i, position) in boards.iter().enumerate() {
         // A terminal position (mate/stalemate) has no move to search, and
         // Stockfish's "mate 0" there is ambiguous — score it ourselves.
@@ -98,10 +103,12 @@ pub fn analyse_game(
             };
             evals_white.push(cp);
             best_uci.push(None);
+            pvs.push(Vec::new());
         } else {
             let analysis = engine.analyse(&position.to_fen(), movetime_ms)?;
             evals_white.push(white_centipawns(analysis.score, position.side_to_move));
             best_uci.push(analysis.best_move);
+            pvs.push(analysis.pv);
         }
         progress(i + 1, total);
     }
@@ -119,6 +126,7 @@ pub fn analyse_game(
         let best_san = best_uci[i]
             .as_deref()
             .and_then(|uci| uci_to_san(&boards[i], uci));
+        let best_line = pv_to_san(&boards[i], &pvs[i], 6);
         let played_uci = mv.to_uci();
         let played_is_best = best_uci[i].as_deref() == Some(played_uci.as_str());
 
@@ -127,6 +135,7 @@ pub fn analyse_game(
             played_uci,
             best_san,
             best_uci: best_uci[i].clone(),
+            best_line,
             judgment: judge(loss, played_is_best),
             centipawn_loss: loss,
             eval_white: evals_white[i + 1],
@@ -184,4 +193,19 @@ fn uci_to_san(board: &Board, uci: &str) -> Option<String> {
         .into_iter()
         .find(|m| m.to_uci() == uci)
         .map(|m| san(board, m))
+}
+
+/// Convert up to `limit` plies of a UCI principal variation into SAN, replaying
+/// from `board`. Stops early if a move doesn't apply (truncated/odd PV).
+fn pv_to_san(board: &Board, pv_uci: &[String], limit: usize) -> Vec<String> {
+    let mut current = *board;
+    let mut line = Vec::new();
+    for uci in pv_uci.iter().take(limit) {
+        let Some(mv) = legal_moves(&current).into_iter().find(|m| m.to_uci() == *uci) else {
+            break;
+        };
+        line.push(san(&current, mv));
+        current.make_move(mv);
+    }
+    line
 }
