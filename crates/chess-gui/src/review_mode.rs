@@ -156,6 +156,8 @@ struct GameButton(usize);
 struct NavButton(Nav);
 #[derive(Component)]
 struct ExplainButton;
+#[derive(Component)]
+struct RePickButton;
 
 #[derive(Clone, Copy)]
 enum Nav {
@@ -301,10 +303,17 @@ fn handle_review_buttons(
     game_buttons: Query<(&Interaction, &GameButton), Changed<Interaction>>,
     nav_buttons: Query<(&Interaction, &NavButton), Changed<Interaction>>,
     explain: Query<&Interaction, (Changed<Interaction>, With<ExplainButton>)>,
+    repick: Query<&Interaction, (Changed<Interaction>, With<RePickButton>)>,
 ) {
     if pressed(back.iter()) {
         next_mode.set(AppMode::Play);
         return;
+    }
+    if pressed(repick.iter()) {
+        // Return to the (cached) game list to review a different game.
+        state.phase = Phase::Picking;
+        state.explanation = Explanation::Idle;
+        dirty.0 = true;
     }
     if pressed(explain.iter()) {
         start_explanation(&mut state, &mut jobs);
@@ -622,14 +631,43 @@ fn build_picker(commands: &mut Commands, panel: Entity, state: &ReviewState) {
         15.0,
         MUTED,
     );
+    let user = state.username.trim().to_lowercase();
     for (i, g) in state.games.iter().enumerate() {
+        let user_is_white = g.white.to_lowercase() == user;
+        let (result_str, opponent) = if user_is_white {
+            (g.white_result.as_str(), &g.black)
+        } else {
+            (g.black_result.as_str(), &g.white)
+        };
+        let (tag, tint) = match outcome_of(result_str) {
+            Outcome::Win => ("Win ", Color::srgb(0.18, 0.34, 0.22)),
+            Outcome::Loss => ("Loss", Color::srgb(0.36, 0.20, 0.20)),
+            Outcome::Draw => ("Draw", Color::srgb(0.26, 0.26, 0.20)),
+        };
         let label = format!(
-            "{} {} vs {}",
-            short_class(&g.time_class),
-            g.white,
-            g.black
+            "{tag}  vs {opponent}  {moves}m  {class}",
+            moves = g.moves,
+            class = short_class(&g.time_class),
         );
-        spawn_button(commands, panel, &label, GameButton(i), 320.0, Color::srgb(0.20, 0.22, 0.27));
+        spawn_button(commands, panel, &label, GameButton(i), 320.0, tint);
+    }
+}
+
+/// The player's outcome from a Chess.com per-side result string.
+enum Outcome {
+    Win,
+    Loss,
+    Draw,
+}
+
+fn outcome_of(result: &str) -> Outcome {
+    match result {
+        "win" => Outcome::Win,
+        // Chess.com's draw result strings.
+        "agreed" | "stalemate" | "repetition" | "insufficient" | "50move"
+        | "timevsinsufficient" => Outcome::Draw,
+        // Everything else (resigned, checkmated, timeout, abandoned, ...) is a loss.
+        _ => Outcome::Loss,
     }
 }
 
@@ -725,6 +763,8 @@ fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState
     spawn_button(commands, nav_row, ">", NavButton(Nav::Next), 44.0, NAVCOL);
     spawn_button(commands, nav_row, ">|", NavButton(Nav::End), 44.0, NAVCOL);
     spawn_text(commands, panel, "(arrow keys work too)", 12.0, MUTED);
+
+    spawn_button(commands, panel, "Pick another game", RePickButton, 170.0, ACCENT);
 }
 
 fn spawn_eval_bar(commands: &mut Commands, parent: Entity, white_fraction: f32) {

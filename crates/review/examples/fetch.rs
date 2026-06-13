@@ -17,14 +17,16 @@ fn main() {
             println!("{} recent games for {username}:\n", games.len());
             for (i, g) in games.iter().enumerate() {
                 println!(
-                    "{:>2}. [{}] {} ({}) vs {} ({})  {}",
+                    "{:>2}. [{}] {} ({}) [{}] vs {} ({}) [{}]  {} moves",
                     i + 1,
                     g.time_class,
                     g.white,
                     g.white_rating,
+                    g.white_result,
                     g.black,
                     g.black_rating,
-                    g.url,
+                    g.black_result,
+                    g.moves,
                 );
             }
         }
