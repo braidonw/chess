@@ -6,22 +6,18 @@
 //! engine preferred. Get it right and move on; get it wrong and retry or reveal.
 //!
 //! The board is the shared one from `board_view`; we drive it via [`Game`] and
-//! handle dragging here (a small, self-contained version of the play-mode drag).
+//! answer moves through the shared click-to-move handler ([`BoardInput`]).
 
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Mutex;
 use std::thread;
 
-use chess_core::{legal_moves, Board, Color as ChessColor, Move, PieceType, Square};
+use chess_core::{legal_moves, Board, Color as ChessColor, Move};
 use engine::Stockfish;
 use review::{build_report, recent_games, Judgment};
 
-use crate::board_view::{
-    cursor_world_position, square_at, square_center, AppMode, Game, NeedsRedraw, Perspective,
-    PieceView,
-};
+use crate::board_view::{AppMode, BoardInput, Game, NeedsRedraw, Perspective};
 use crate::ui::{spawn_button, spawn_text, ACCENT, BAD, GOOD, MUTED, PANEL_BG, TEXT};
 
 /// Games to analyse when hunting for blunders, engine time per position, and
@@ -29,8 +25,6 @@ use crate::ui::{spawn_button, spawn_text, ACCENT, BAD, GOOD, MUTED, PANEL_BG, TE
 const GAMES_TO_SCAN: usize = 8;
 const MOVETIME_MS: u32 = 130;
 const MAX_PUZZLES: usize = 12;
-/// Lift a dragged piece above the rest.
-const Z_DRAGGED: f32 = 2.0;
 
 pub struct PuzzlePlugin;
 
@@ -38,7 +32,6 @@ impl Plugin for PuzzlePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PuzzleData>()
             .init_resource::<PuzzleJobs>()
-            .init_resource::<PuzzleDrag>()
             .init_resource::<PuzzleDirty>()
             .add_systems(OnEnter(AppMode::Puzzle), enter_puzzle)
             .add_systems(OnExit(AppMode::Puzzle), exit_puzzle)
@@ -48,8 +41,8 @@ impl Plugin for PuzzlePlugin {
                     puzzle_text_input,
                     handle_puzzle_buttons,
                     poll_generation,
-                    puzzle_input,
-                    puzzle_drag_follow,
+                    puzzle_board_input,
+                    apply_puzzle_move,
                     rebuild_panel,
                 )
                     .run_if(in_state(AppMode::Puzzle)),
@@ -140,12 +133,6 @@ struct PuzzleJobs {
 }
 
 #[derive(Resource, Default)]
-struct PuzzleDrag {
-    entity: Option<Entity>,
-    from: Option<Square>,
-}
-
-#[derive(Resource, Default)]
 struct PuzzleDirty(bool);
 
 // --- Components --------------------------------------------------------------
@@ -200,16 +187,10 @@ fn enter_puzzle(mut commands: Commands, mut dirty: ResMut<PuzzleDirty>) {
     dirty.0 = true;
 }
 
-fn exit_puzzle(
-    mut commands: Commands,
-    puzzle_ui: Query<Entity, With<PuzzleUi>>,
-    mut drag: ResMut<PuzzleDrag>,
-) {
+fn exit_puzzle(mut commands: Commands, puzzle_ui: Query<Entity, With<PuzzleUi>>) {
     for entity in &puzzle_ui {
         commands.entity(entity).despawn();
     }
-    drag.entity = None;
-    drag.from = None;
 }
 
 // --- Generation -------------------------------------------------------------
@@ -463,80 +444,31 @@ fn advance(
     }
 }
 
-// --- Solving: board dragging ------------------------------------------------
+// --- Solving: board input ---------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn puzzle_input(
-    mouse: Res<ButtonInput<MouseButton>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
+/// Enable click-to-move while a puzzle is waiting to be solved.
+fn puzzle_board_input(mut input: ResMut<BoardInput>, data: Res<PuzzleData>) {
+    input.enabled = matches!(data.phase, Phase::Solving) && data.status == Status::Unsolved;
+    input.locked_color = None;
+}
+
+/// Apply the move the player made as their answer to the current puzzle.
+fn apply_puzzle_move(
+    mut input: ResMut<BoardInput>,
     mut data: ResMut<PuzzleData>,
-    mut drag: ResMut<PuzzleDrag>,
     mut game: ResMut<Game>,
     mut redraw: ResMut<NeedsRedraw>,
     mut dirty: ResMut<PuzzleDirty>,
-    perspective: Res<Perspective>,
-    mut pieces: Query<(Entity, &mut Transform), With<PieceView>>,
 ) {
+    let Some(mv) = input.completed.take() else {
+        return;
+    };
     if !matches!(data.phase, Phase::Solving) || data.status != Status::Unsolved {
         return;
     }
-    let cursor = cursor_world_position(&windows, &cameras);
-
-    // Pick up.
-    if mouse.just_pressed(MouseButton::Left) && drag.entity.is_none() {
-        let Some(square) = cursor.and_then(|p| square_at(p, perspective.0)) else {
-            return;
-        };
-        let Some(piece) = game.board.piece_at(square) else {
-            return;
-        };
-        if piece.color != game.board.side_to_move {
-            return;
-        }
-        let (cx, cy) = square_center(square, perspective.0);
-        let Some(entity) = pieces
-            .iter()
-            .find(|(_, xf)| (xf.translation.x - cx).abs() < 1.0 && (xf.translation.y - cy).abs() < 1.0)
-            .map(|(e, _)| e)
-        else {
-            return;
-        };
-        if let Ok((_, mut xf)) = pieces.get_mut(entity) {
-            xf.translation.z = Z_DRAGGED;
-        }
-        drag.entity = Some(entity);
-        drag.from = Some(square);
-        return;
-    }
-
-    // Drop.
-    if mouse.just_released(MouseButton::Left) {
-        let (Some(_entity), Some(from)) = (drag.entity.take(), drag.from.take()) else {
-            return;
-        };
-        if let Some(to) = cursor.and_then(|p| square_at(p, perspective.0)) {
-            if let Some(mv) = pick_move(&game.board, from, to) {
-                check_answer(&mut data, mv, &mut game);
-            }
-        }
-        redraw.0 = true; // snap back (or show the played solution)
-        dirty.0 = true;
-    }
-}
-
-/// Choose the legal move for a from/to drag, preferring an exact match to the
-/// puzzle solution, then a queen promotion, then any.
-fn pick_move(board: &Board, from: Square, to: Square) -> Option<Move> {
-    let candidates: Vec<Move> = legal_moves(board)
-        .into_iter()
-        .filter(|m| m.from == from && m.to == to)
-        .collect();
-    candidates
-        .iter()
-        .find(|m| m.promotion() == Some(PieceType::Queen))
-        .or_else(|| candidates.first())
-        .copied()
+    check_answer(&mut data, mv, &mut game);
+    redraw.0 = true; // snap back (or show the played solution)
+    dirty.0 = true;
 }
 
 fn check_answer(data: &mut PuzzleData, played: Move, game: &mut Game) {
@@ -555,24 +487,6 @@ fn check_answer(data: &mut PuzzleData, played: Move, game: &mut Game) {
     } else {
         data.attempts += 1;
         data.feedback = "Not the best move — try again.".to_string();
-    }
-}
-
-fn puzzle_drag_follow(
-    drag: Res<PuzzleDrag>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
-    mut pieces: Query<&mut Transform, With<PieceView>>,
-) {
-    let Some(entity) = drag.entity else {
-        return;
-    };
-    let Some(pos) = cursor_world_position(&windows, &cameras) else {
-        return;
-    };
-    if let Ok(mut xf) = pieces.get_mut(entity) {
-        xf.translation.x = pos.x;
-        xf.translation.y = pos.y;
     }
 }
 

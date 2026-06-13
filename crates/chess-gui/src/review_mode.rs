@@ -15,11 +15,11 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Mutex;
 use std::thread;
 
-use chess_core::{parse_pgn, Board, Color as ChessColor, Move};
+use chess_core::{legal_moves, parse_pgn, san, Board, Color as ChessColor, Move};
 use engine::Stockfish;
 use review::{analyse_game, explain_move, recent_games, ChessComGame, GameReview, Judgment, MoveContext};
 
-use crate::board_view::{AppMode, Game, NeedsRedraw, Perspective};
+use crate::board_view::{AppMode, BoardInput, Game, NeedsRedraw, Perspective};
 use crate::ui::{
     any_pressed as pressed, spawn_button, spawn_text, ACCENT, BAD, GOOD, MUTED, PANEL_BG, TEXT,
 };
@@ -47,6 +47,8 @@ impl Plugin for ReviewPlugin {
                     text_input,
                     handle_review_buttons,
                     nav_keys,
+                    review_board_input,
+                    apply_review_move,
                     poll_fetch,
                     poll_analysis,
                     poll_explanation,
@@ -88,8 +90,33 @@ struct ReviewState {
     moves: Vec<Move>,
     review: Option<GameReview>,
     ply: usize,
+    /// An analysis line the user is exploring off the mainline, if any.
+    exploring: Option<Variation>,
     /// AI explanation of the current move (reset when the ply changes).
     explanation: Explanation,
+}
+
+/// A side line the user is playing out from a mainline position — either by
+/// moving pieces on the board or by loading the engine's recommended line. The
+/// board shows `boards[view - 1]`; `view` walks the (possibly pre-filled) line.
+struct Variation {
+    /// The mainline ply this line branches from.
+    base_ply: usize,
+    /// Positions after each half-move of the line.
+    boards: Vec<Board>,
+    moves: Vec<Move>,
+    sans: Vec<String>,
+    /// How many half-moves into the line are currently shown (1..=boards.len()).
+    view: usize,
+}
+
+impl Variation {
+    fn current_board(&self) -> Board {
+        self.boards[self.view - 1]
+    }
+    fn current_move(&self) -> Move {
+        self.moves[self.view - 1]
+    }
 }
 
 /// State of the on-demand AI explanation for the current move.
@@ -112,6 +139,7 @@ impl Default for ReviewState {
             moves: Vec::new(),
             review: None,
             ply: 0,
+            exploring: None,
             explanation: Explanation::Idle,
         }
     }
@@ -160,6 +188,12 @@ struct NavButton(Nav);
 struct ExplainButton;
 #[derive(Component)]
 struct RePickButton;
+/// Load the engine's recommended line as an exploration variation.
+#[derive(Component)]
+struct FollowLineButton;
+/// Leave the current exploration line and return to the mainline.
+#[derive(Component)]
+struct ExitLineButton;
 
 #[derive(Clone, Copy)]
 enum Nav {
@@ -306,6 +340,8 @@ fn handle_review_buttons(
     nav_buttons: Query<(&Interaction, &NavButton), Changed<Interaction>>,
     explain: Query<&Interaction, (Changed<Interaction>, With<ExplainButton>)>,
     repick: Query<&Interaction, (Changed<Interaction>, With<RePickButton>)>,
+    follow: Query<&Interaction, (Changed<Interaction>, With<FollowLineButton>)>,
+    exit_line: Query<&Interaction, (Changed<Interaction>, With<ExitLineButton>)>,
 ) {
     if pressed(back.iter()) {
         next_mode.set(AppMode::Play);
@@ -314,7 +350,18 @@ fn handle_review_buttons(
     if pressed(repick.iter()) {
         // Return to the (cached) game list to review a different game.
         state.phase = Phase::Picking;
+        state.exploring = None;
         state.explanation = Explanation::Idle;
+        dirty.0 = true;
+    }
+    if pressed(follow.iter()) {
+        follow_engine_line(&mut state);
+        show_position(&state, &mut game, &mut redraw);
+        dirty.0 = true;
+    }
+    if pressed(exit_line.iter()) {
+        state.exploring = None;
+        show_position(&state, &mut game, &mut redraw);
         dirty.0 = true;
     }
     if pressed(explain.iter()) {
@@ -328,17 +375,125 @@ fn handle_review_buttons(
     for (interaction, button) in &game_buttons {
         if *interaction == Interaction::Pressed {
             start_analysis(button.0, &mut state, &mut jobs, &mut perspective);
-            show_ply(&state, &mut game, &mut redraw);
+            show_position(&state, &mut game, &mut redraw);
             dirty.0 = true;
         }
     }
     for (interaction, nav) in &nav_buttons {
         if *interaction == Interaction::Pressed {
             apply_nav(nav.0, &mut state);
-            show_ply(&state, &mut game, &mut redraw);
+            show_position(&state, &mut game, &mut redraw);
             dirty.0 = true;
         }
     }
+}
+
+/// Enable click-to-move on the review board only while stepping through a game,
+/// so the user can play out their own analysis lines.
+fn review_board_input(state: Res<ReviewState>, mut input: ResMut<BoardInput>) {
+    input.enabled = matches!(state.phase, Phase::Walkthrough);
+    input.locked_color = None;
+}
+
+/// Apply a move the user played on the review board, branching (or extending) an
+/// exploration line off the current position.
+fn apply_review_move(
+    mut input: ResMut<BoardInput>,
+    mut state: ResMut<ReviewState>,
+    mut game: ResMut<Game>,
+    mut redraw: ResMut<NeedsRedraw>,
+    mut dirty: ResMut<PanelDirty>,
+) {
+    let Some(mv) = input.completed.take() else {
+        return;
+    };
+    if !matches!(state.phase, Phase::Walkthrough) {
+        return;
+    }
+    // The move is legal on whatever position the board is showing.
+    let base = match &state.exploring {
+        Some(v) => v.current_board(),
+        None => match state.boards.get(state.ply) {
+            Some(board) => *board,
+            None => return,
+        },
+    };
+    let move_san = san(&base, mv);
+    let mut next = base;
+    next.make_move(mv);
+
+    match &mut state.exploring {
+        Some(v) => {
+            // Truncate anything ahead of where we are, then append the new move.
+            v.boards.truncate(v.view);
+            v.moves.truncate(v.view);
+            v.sans.truncate(v.view);
+            v.boards.push(next);
+            v.moves.push(mv);
+            v.sans.push(move_san);
+            v.view += 1;
+        }
+        None => {
+            state.exploring = Some(Variation {
+                base_ply: state.ply,
+                boards: vec![next],
+                moves: vec![mv],
+                sans: vec![move_san],
+                view: 1,
+            });
+        }
+    }
+    state.explanation = Explanation::Idle;
+    show_position(&state, &mut game, &mut redraw);
+    dirty.0 = true;
+}
+
+/// Load the engine's recommended line for the current move as an exploration
+/// variation, ready to step through with the nav controls.
+fn follow_engine_line(state: &mut ReviewState) {
+    let Some(review) = &state.review else {
+        return;
+    };
+    // The recommended line belongs to the move that produced the current ply.
+    let Some(idx) = state.ply.checked_sub(1) else {
+        return;
+    };
+    let (Some(mr), Some(start)) = (review.moves.get(idx), state.boards.get(idx)) else {
+        return;
+    };
+    if mr.best_line.is_empty() {
+        return;
+    }
+
+    // Replay the SAN line against the board to recover the moves.
+    let start = *start;
+    let mut board = start;
+    let mut boards = Vec::new();
+    let mut moves = Vec::new();
+    let mut sans = Vec::new();
+    for want in &mr.best_line {
+        let Some(mv) = legal_moves(&board)
+            .into_iter()
+            .find(|m| san(&board, *m) == *want)
+        else {
+            break;
+        };
+        board.make_move(mv);
+        boards.push(board);
+        moves.push(mv);
+        sans.push(want.clone());
+    }
+    if boards.is_empty() {
+        return;
+    }
+    state.exploring = Some(Variation {
+        base_ply: idx,
+        boards,
+        moves,
+        sans,
+        view: 1,
+    });
+    state.explanation = Explanation::Idle;
 }
 
 fn start_analysis(
@@ -388,6 +543,7 @@ fn start_analysis(
     );
     state.moves = parsed.moves.clone();
     state.ply = 0;
+    state.exploring = None;
     state.review = None;
     state.explanation = Explanation::Idle;
     state.phase = Phase::Analysing {
@@ -540,12 +696,38 @@ fn nav_keys(
     };
     if let Some(nav) = nav {
         apply_nav(nav, &mut state);
-        show_ply(&state, &mut game, &mut redraw);
+        show_position(&state, &mut game, &mut redraw);
         dirty.0 = true;
     }
 }
 
 fn apply_nav(nav: Nav, state: &mut ReviewState) {
+    // The explanation is per-move; clear it whenever we move.
+    state.explanation = Explanation::Idle;
+
+    // While exploring a side line, nav walks (and unwinds) that line instead of
+    // the mainline. Start/End leave the line and jump on the mainline.
+    if state.exploring.is_some() {
+        match nav {
+            Nav::Next => {
+                let v = state.exploring.as_mut().unwrap();
+                if v.view < v.boards.len() {
+                    v.view += 1;
+                }
+                return;
+            }
+            Nav::Prev => {
+                let v = state.exploring.as_mut().unwrap();
+                v.view -= 1;
+                if v.view == 0 {
+                    state.exploring = None;
+                }
+                return;
+            }
+            Nav::Start | Nav::End => state.exploring = None,
+        }
+    }
+
     let last = state.last_ply();
     state.ply = match nav {
         Nav::Start => 0,
@@ -553,17 +735,24 @@ fn apply_nav(nav: Nav, state: &mut ReviewState) {
         Nav::Next => (state.ply + 1).min(last),
         Nav::End => last,
     };
-    // The explanation is per-move; clear it when we move.
-    state.explanation = Explanation::Idle;
 }
 
-/// Write the current ply's position onto the shared board.
-fn show_ply(state: &ReviewState, game: &mut Game, redraw: &mut NeedsRedraw) {
-    if let Some(board) = state.boards.get(state.ply) {
-        game.board = *board;
-        game.last_move = state.ply.checked_sub(1).and_then(|i| state.moves.get(i).copied());
-        redraw.0 = true;
-    }
+/// Write the position currently in view (mainline ply, or the active
+/// exploration line) onto the shared board.
+fn show_position(state: &ReviewState, game: &mut Game, redraw: &mut NeedsRedraw) {
+    let (board, last) = if let Some(v) = &state.exploring {
+        (v.current_board(), Some(v.current_move()))
+    } else if let Some(board) = state.boards.get(state.ply) {
+        (
+            *board,
+            state.ply.checked_sub(1).and_then(|i| state.moves.get(i).copied()),
+        )
+    } else {
+        return;
+    };
+    game.board = board;
+    game.last_move = last;
+    redraw.0 = true;
 }
 
 // --- Panel UI ---------------------------------------------------------------
@@ -680,6 +869,25 @@ fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState
 
     spawn_text(commands, panel, &state.title, 14.0, MUTED);
 
+    // When exploring a side line, the panel shows that line and its controls
+    // instead of the mainline review.
+    if let Some(v) = &state.exploring {
+        spawn_text(commands, panel, "Exploring line", 17.0, ACCENT);
+        let base = &state.boards[v.base_ply];
+        let line = format_pv(base, &v.sans[..v.view]);
+        spawn_text(commands, panel, &line, 16.0, TEXT);
+        spawn_text(
+            commands,
+            panel,
+            "Click pieces to add moves. < undo · > step the line.",
+            12.0,
+            MUTED,
+        );
+        spawn_nav_row(commands, panel);
+        spawn_button(commands, panel, "Back to game", ExitLineButton, 150.0, ACCENT);
+        return;
+    }
+
     // Eval readout + bar (white advantage).
     let eval = review.evals_white.get(state.ply).copied().unwrap_or(0);
     spawn_text(commands, panel, &format!("Eval: {}", fmt_eval(eval)), 16.0, TEXT);
@@ -711,6 +919,16 @@ fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState
                         12.0,
                         MUTED,
                     );
+                    if !m.best_line.is_empty() {
+                        spawn_button(
+                            commands,
+                            panel,
+                            "Play this line",
+                            FollowLineButton,
+                            150.0,
+                            Color::srgb(0.20, 0.45, 0.32),
+                        );
+                    }
                 }
             }
         }
@@ -755,6 +973,16 @@ fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState
     }
 
     // Navigation row.
+    spawn_nav_row(commands, panel);
+    spawn_text(commands, panel, "(arrow keys work too)", 12.0, MUTED);
+    spawn_text(commands, panel, "Click a piece to try your own line.", 12.0, MUTED);
+
+    spawn_button(commands, panel, "Pick another game", RePickButton, 170.0, ACCENT);
+}
+
+/// The |< · < · > · >| navigation row, shared by the mainline and exploration
+/// views (the buttons mean "step the line" while a variation is active).
+fn spawn_nav_row(commands: &mut Commands, panel: Entity) {
     let nav_row = commands
         .spawn((
             Node {
@@ -770,9 +998,6 @@ fn build_walkthrough(commands: &mut Commands, panel: Entity, state: &ReviewState
     spawn_button(commands, nav_row, "<", NavButton(Nav::Prev), 44.0, NAVCOL);
     spawn_button(commands, nav_row, ">", NavButton(Nav::Next), 44.0, NAVCOL);
     spawn_button(commands, nav_row, ">|", NavButton(Nav::End), 44.0, NAVCOL);
-    spawn_text(commands, panel, "(arrow keys work too)", 12.0, MUTED);
-
-    spawn_button(commands, panel, "Pick another game", RePickButton, 170.0, ACCENT);
 }
 
 /// Format a SAN line with move numbers, starting from `start`, e.g.

@@ -5,16 +5,18 @@
 //! [`SQUARE_SIZE`] pixels; [`Perspective`] decides which color sits at the
 //! bottom, so the board can flip when you play Black.
 //!
-//! Interaction is drag-and-drop, with legal-move dots, last-move and check
+//! Interaction is click-to-move (click a piece, then click its destination),
+//! with a selected-square highlight, legal-move dots, last-move and check
 //! highlights, and a promotion picker when a pawn reaches the last rank.
-//! Stockfish plays the other side at a selectable strength.
+//! Stockfish plays the other side at a selectable strength. The shared
+//! [`board_clicks`] handler serves every mode, driven by [`BoardInput`].
 //!
 //! The board ([`Game`]) is the single source of truth; one [`sync_board`]
 //! system rebuilds piece and highlight entities whenever it changes, and
 //! [`update_panel`] rebuilds the side panel. At most ~32 pieces, so a full
 //! rebuild is trivially cheap and can never desync.
 //!
-//! Controls: drag to move · New Game / Play White / Play Black / Flip ·
+//! Controls: click to move · New Game / Play White / Play Black / Flip ·
 //! difficulty buttons · `E` toggles the engine · `R` starts a new game.
 
 use bevy::prelude::*;
@@ -34,12 +36,17 @@ const Z_SQUARE: f32 = 0.0;
 const Z_HIGHLIGHT: f32 = 0.25;
 const Z_HINT: f32 = 0.5;
 const Z_PIECE: f32 = 1.0;
-const Z_DRAGGED: f32 = 2.0;
 const Z_PROMO_BG: f32 = 3.0;
 const Z_PROMO_PIECE: f32 = 3.1;
 
 /// Inset the piece sprite within its square so pieces don't touch the edges.
 const PIECE_SIZE: f32 = SQUARE_SIZE * 0.92;
+
+/// Coordinate-label font size, and where the label rows/columns sit just
+/// outside the board's bottom and left edges.
+const COORD_FONT: f32 = 16.0;
+const FILE_LABEL_Y: f32 = BOARD_OFFSET_Y - SQUARE_SIZE * 4.0 - 16.0;
+const RANK_LABEL_X: f32 = BOARD_OFFSET_X - SQUARE_SIZE * 4.0 - 14.0;
 
 /// Selectable engine strengths, weakest first. The last is full strength.
 const DIFFICULTIES: [(&str, Strength); 5] = [
@@ -68,7 +75,8 @@ pub struct ChessBoardPlugin;
 impl Plugin for ChessBoardPlugin {
     fn build(&self, app: &mut App) {
         app.init_state::<AppMode>()
-            .init_resource::<Selection>()
+            .init_resource::<ClickSelection>()
+            .init_resource::<BoardInput>()
             .init_resource::<NeedsRedraw>()
             .init_resource::<NewGamePending>()
             .init_resource::<Promotion>()
@@ -82,17 +90,20 @@ impl Plugin for ChessBoardPlugin {
                     keyboard_controls,
                     handle_buttons,
                     handle_new_game,
-                    handle_mouse,
+                    play_board_input,
+                    apply_play_move,
                     drive_engine,
                     update_status_text,
                     update_panel,
-                    drag_follow_cursor,
                 )
                     .chain()
                     .run_if(in_state(AppMode::Play)),
             )
-            // Board rendering and layout are shared by both modes.
-            .add_systems(Update, (sync_board, button_visuals, reposition_squares));
+            // Board rendering, layout, and click-to-move are shared by all modes.
+            .add_systems(
+                Update,
+                (sync_board, button_visuals, reposition_squares, reposition_coords, board_clicks),
+            );
     }
 }
 
@@ -159,15 +170,25 @@ struct BoardAssets {
     move_hint: Handle<ColorMaterial>,
 }
 
-/// What the player is currently dragging, if anything.
+/// The piece the player has clicked to select, and its legal moves. Empty when
+/// nothing is selected. Shared across modes via [`board_clicks`].
 #[derive(Resource, Default)]
-struct Selection {
-    drag: Option<Drag>,
+struct ClickSelection {
+    selected: Option<Square>,
+    legal: Vec<Move>,
 }
 
-struct Drag {
-    entity: Entity,
-    legal: Vec<Move>,
+/// How the shared click-to-move handler should behave this frame. Each mode
+/// sets these every frame while active; the handler writes the completed move
+/// back for the mode to apply (play it, branch a variation, check a puzzle...).
+#[derive(Resource, Default)]
+pub(crate) struct BoardInput {
+    /// Whether board clicks should select / move pieces at all.
+    pub(crate) enabled: bool,
+    /// A color the human may not move (the engine's side, in play mode).
+    pub(crate) locked_color: Option<ChessColor>,
+    /// A legal move the user just completed, awaiting the mode to apply it.
+    pub(crate) completed: Option<Move>,
 }
 
 // --- Components --------------------------------------------------------------
@@ -188,6 +209,18 @@ struct MoveHint;
 /// A square tint for the last move or a king in check; rebuilt on every redraw.
 #[derive(Component)]
 struct SquareHighlight;
+
+/// The highlight under the currently selected piece (click-to-move).
+#[derive(Component)]
+struct SelectionHighlight;
+
+/// A file (a-h) coordinate label below the board; repositioned on flip.
+#[derive(Component)]
+struct FileLabel(u8);
+
+/// A rank (1-8) coordinate label left of the board; repositioned on flip.
+#[derive(Component)]
+struct RankLabel(u8);
 
 /// A promotion-picker cell sprite (background or piece).
 #[derive(Component)]
@@ -261,6 +294,30 @@ fn setup(
                 Transform::from_xyz(x, y, Z_SQUARE),
             ));
         }
+    }
+
+    // Coordinate labels: files a-h below the board, ranks 1-8 to its left.
+    // Positions track the perspective via reposition_coords.
+    let coord_color = Color::srgb(0.56, 0.58, 0.64);
+    for file in 0..8u8 {
+        let (x, _) = square_center(Square::from_file_rank(file, 0), ChessColor::White);
+        commands.spawn((
+            FileLabel(file),
+            Text2d::new(((b'a' + file) as char).to_string()),
+            TextFont { font_size: COORD_FONT, ..default() },
+            TextColor(coord_color),
+            Transform::from_xyz(x, FILE_LABEL_Y, Z_PIECE),
+        ));
+    }
+    for rank in 0..8u8 {
+        let (_, y) = square_center(Square::from_file_rank(0, rank), ChessColor::White);
+        commands.spawn((
+            RankLabel(rank),
+            Text2d::new(((b'1' + rank) as char).to_string()),
+            TextFont { font_size: COORD_FONT, ..default() },
+            TextColor(coord_color),
+            Transform::from_xyz(RANK_LABEL_X, y, Z_PIECE),
+        ));
     }
 
     commands.spawn((
@@ -529,11 +586,11 @@ fn handle_new_game(
     mut pending: ResMut<NewGamePending>,
     mut commands: Commands,
     mut game: ResMut<Game>,
-    mut selection: ResMut<Selection>,
+    mut selection: ResMut<ClickSelection>,
     mut promotion: ResMut<Promotion>,
     mut redraw: ResMut<NeedsRedraw>,
     mut link: ResMut<EngineLink>,
-    transient: Query<Entity, Or<(With<MoveHint>, With<PromotionPicker>)>>,
+    transient: Query<Entity, Or<(With<MoveHint>, With<SelectionHighlight>, With<PromotionPicker>)>>,
 ) {
     if !pending.0 {
         return;
@@ -541,7 +598,8 @@ fn handle_new_game(
     pending.0 = false;
 
     *game = Game::new();
-    selection.drag = None;
+    selection.selected = None;
+    selection.legal.clear();
     promotion.0 = None;
     for entity in &transient {
         commands.entity(entity).despawn();
@@ -552,21 +610,44 @@ fn handle_new_game(
 
 // --- Input: mouse / dragging ------------------------------------------------
 
+/// Enable click-to-move for play mode each frame: the engine's pieces are
+/// locked, everything else of the side to move is movable.
+fn play_board_input(mut input: ResMut<BoardInput>, engine_side: Res<EngineSide>) {
+    input.enabled = true;
+    input.locked_color = engine_side.0;
+}
+
+/// Apply a move the player completed on the board.
+fn apply_play_move(
+    mut input: ResMut<BoardInput>,
+    mut game: ResMut<Game>,
+    mut redraw: ResMut<NeedsRedraw>,
+) {
+    if let Some(mv) = input.completed.take() {
+        game.play(mv);
+        redraw.0 = true;
+    }
+}
+
+/// The shared click-to-move handler, running in every mode. It reads the
+/// displayed position from [`Game`], shows a selection highlight and legal-move
+/// dots, and on the second click records the chosen move in
+/// [`BoardInput::completed`] for the active mode to apply. Promotions open the
+/// picker; the chosen piece is then recorded the same way.
 #[allow(clippy::too_many_arguments)]
-fn handle_mouse(
+fn board_clicks(
     mut commands: Commands,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform)>,
-    mut game: ResMut<Game>,
-    mut selection: ResMut<Selection>,
+    game: Res<Game>,
+    mut input: ResMut<BoardInput>,
+    mut selection: ResMut<ClickSelection>,
     mut promotion: ResMut<Promotion>,
-    mut redraw: ResMut<NeedsRedraw>,
-    engine_side: Res<EngineSide>,
-    perspective: Res<Perspective>,
     assets: Res<BoardAssets>,
-    mut pieces: Query<(Entity, &mut Transform), With<PieceView>>,
+    perspective: Res<Perspective>,
     hints: Query<Entity, With<MoveHint>>,
+    selhi: Query<Entity, With<SelectionHighlight>>,
     pickers: Query<Entity, With<PromotionPicker>>,
 ) {
     let cursor = cursor_world_position(&windows, &cameras);
@@ -583,89 +664,114 @@ fn handle_mouse(
                     .iter()
                     .find(|(center, _)| center.distance(pos) < SQUARE_SIZE * 0.5)
                 {
-                    game.play(*mv);
+                    input.completed = Some(*mv);
                 }
             }
-            redraw.0 = true;
+            clear_selection(&mut commands, &hints, &selhi, &mut selection);
         }
         return;
     }
 
-    // --- Pick up -----------------------------------------------------------
-    if mouse.just_pressed(MouseButton::Left) && selection.drag.is_none() {
-        let Some(square) = cursor.and_then(|p| square_at(p, perspective.0)) else {
-            return;
-        };
-        let Some(piece) = game.board.piece_at(square) else {
-            return;
-        };
-        if piece.color != game.board.side_to_move || engine_side.0 == Some(piece.color) {
+    // If the board changed under us (engine move, navigation, a new puzzle),
+    // drop any stale selection so dots and highlights don't linger.
+    if game.is_changed() && selection.selected.is_some() {
+        clear_selection(&mut commands, &hints, &selhi, &mut selection);
+    }
+
+    if !input.enabled {
+        if selection.selected.is_some() {
+            clear_selection(&mut commands, &hints, &selhi, &mut selection);
+        }
+        return;
+    }
+    if !mouse.just_pressed(MouseButton::Left) {
+        return;
+    }
+    let Some(square) = cursor.and_then(|p| square_at(p, perspective.0)) else {
+        clear_selection(&mut commands, &hints, &selhi, &mut selection);
+        return;
+    };
+
+    // With a piece already selected, a click is the destination, a deselect, or
+    // a switch to a different piece.
+    if let Some(from) = selection.selected {
+        if from == square {
+            clear_selection(&mut commands, &hints, &selhi, &mut selection);
             return;
         }
-
-        let legal: Vec<Move> = legal_moves(&game.board)
-            .into_iter()
-            .filter(|m| m.from == square)
-            .collect();
-
-        // Find the piece entity sitting on this square's center, then lift it.
-        let (target_x, target_y) = square_center(square, perspective.0);
-        let Some(entity) = pieces
-            .iter()
-            .find(|(_, xf)| {
-                (xf.translation.x - target_x).abs() < 1.0
-                    && (xf.translation.y - target_y).abs() < 1.0
-            })
-            .map(|(entity, _)| entity)
-        else {
+        let matches: Vec<Move> = selection.legal.iter().copied().filter(|m| m.to == square).collect();
+        if matches.len() > 1 {
+            // Several moves to the same square means a promotion choice.
+            begin_promotion(
+                &mut commands,
+                &mut promotion,
+                &assets,
+                perspective.0,
+                game.board.side_to_move,
+                square,
+                &matches,
+            );
+            clear_selection(&mut commands, &hints, &selhi, &mut selection);
             return;
-        };
-        if let Ok((_, mut xf)) = pieces.get_mut(entity) {
-            xf.translation.z = Z_DRAGGED;
+        } else if let Some(mv) = matches.first() {
+            input.completed = Some(*mv);
+            clear_selection(&mut commands, &hints, &selhi, &mut selection);
+            return;
         }
+        // Not a legal destination: fall through to (re)selecting a piece.
+    }
 
-        for mv in &legal {
-            let (x, y) = square_center(mv.to, perspective.0);
-            commands.spawn((
-                MoveHint,
-                Mesh2d(assets.move_dot.clone()),
-                MeshMaterial2d(assets.move_hint.clone()),
-                Transform::from_xyz(x, y, Z_HINT),
-            ));
-        }
+    clear_selection(&mut commands, &hints, &selhi, &mut selection);
 
-        selection.drag = Some(Drag { entity, legal });
+    let Some(piece) = game.board.piece_at(square) else {
+        return;
+    };
+    if piece.color != game.board.side_to_move || input.locked_color == Some(piece.color) {
+        return;
+    }
+    let legal: Vec<Move> = legal_moves(&game.board)
+        .into_iter()
+        .filter(|m| m.from == square)
+        .collect();
+    if legal.is_empty() {
         return;
     }
 
-    // --- Drop --------------------------------------------------------------
-    if mouse.just_released(MouseButton::Left) {
-        let Some(drag) = selection.drag.take() else {
-            return;
-        };
-        for hint in &hints {
-            commands.entity(hint).despawn();
-        }
-
-        if let Some(target) = cursor.and_then(|p| square_at(p, perspective.0)) {
-            let matches: Vec<Move> = drag.legal.iter().copied().filter(|m| m.to == target).collect();
-            if matches.len() > 1 {
-                // Several moves to the same square means a promotion choice.
-                begin_promotion(
-                    &mut commands,
-                    &mut promotion,
-                    &assets,
-                    perspective.0,
-                    game.board.side_to_move,
-                    target,
-                    &matches,
-                );
-            } else if let Some(mv) = matches.first() {
-                game.play(*mv);
-            }
-        }
-        redraw.0 = true;
+    // Highlight the selected square and dot each legal destination.
+    let (sx, sy) = square_center(square, perspective.0);
+    commands.spawn((
+        SelectionHighlight,
+        Sprite::from_color(Color::srgba(0.30, 0.62, 0.85, 0.50), Vec2::splat(SQUARE_SIZE)),
+        Transform::from_xyz(sx, sy, Z_HIGHLIGHT),
+    ));
+    for mv in &legal {
+        let (x, y) = square_center(mv.to, perspective.0);
+        commands.spawn((
+            MoveHint,
+            Mesh2d(assets.move_dot.clone()),
+            MeshMaterial2d(assets.move_hint.clone()),
+            Transform::from_xyz(x, y, Z_HINT),
+        ));
     }
+    selection.selected = Some(square);
+    selection.legal = legal;
+}
+
+/// Despawn the selection highlight and move dots, and clear the selection.
+fn clear_selection(
+    commands: &mut Commands,
+    hints: &Query<Entity, With<MoveHint>>,
+    selhi: &Query<Entity, With<SelectionHighlight>>,
+    selection: &mut ClickSelection,
+) {
+    for entity in hints {
+        commands.entity(entity).despawn();
+    }
+    for entity in selhi {
+        commands.entity(entity).despawn();
+    }
+    selection.selected = None;
+    selection.legal.clear();
 }
 
 /// Lay out the four promotion choices as clickable cells running from the
@@ -716,31 +822,12 @@ fn begin_promotion(
     promotion.0 = Some(cells);
 }
 
-/// While a piece is held, keep it glued to the cursor.
-fn drag_follow_cursor(
-    selection: Res<Selection>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
-    mut pieces: Query<&mut Transform, With<PieceView>>,
-) {
-    let Some(drag) = &selection.drag else {
-        return;
-    };
-    let Some(pos) = cursor_world_position(&windows, &cameras) else {
-        return;
-    };
-    if let Ok(mut xf) = pieces.get_mut(drag.entity) {
-        xf.translation.x = pos.x;
-        xf.translation.y = pos.y;
-    }
-}
-
 // --- Engine -----------------------------------------------------------------
 
 fn drive_engine(
     mut link: ResMut<EngineLink>,
     engine_side: Res<EngineSide>,
-    selection: Res<Selection>,
+    selection: Res<ClickSelection>,
     promotion: Res<Promotion>,
     mut game: ResMut<Game>,
     mut redraw: ResMut<NeedsRedraw>,
@@ -770,7 +857,7 @@ fn drive_engine(
         return;
     }
 
-    if selection.drag.is_none()
+    if selection.selected.is_none()
         && promotion.0.is_none()
         && game.board.side_to_move == side
         && !legal_moves(&game.board).is_empty()
@@ -792,6 +879,26 @@ fn reposition_squares(
     for (square, mut xf) in &mut squares {
         let (x, y) = square_center(square.0, perspective.0);
         xf.translation.x = x;
+        xf.translation.y = y;
+    }
+}
+
+/// Slide the coordinate labels to follow the board when it flips. Files move
+/// along the bottom edge, ranks along the left edge.
+fn reposition_coords(
+    perspective: Res<Perspective>,
+    mut files: Query<(&FileLabel, &mut Transform), Without<RankLabel>>,
+    mut ranks: Query<(&RankLabel, &mut Transform), Without<FileLabel>>,
+) {
+    if !perspective.is_changed() {
+        return;
+    }
+    for (label, mut xf) in &mut files {
+        let (x, _) = square_center(Square::from_file_rank(label.0, 0), perspective.0);
+        xf.translation.x = x;
+    }
+    for (label, mut xf) in &mut ranks {
+        let (_, y) = square_center(Square::from_file_rank(0, label.0), perspective.0);
         xf.translation.y = y;
     }
 }
