@@ -29,7 +29,9 @@ use crate::stockfish::{EngineLink, Strength};
 const SQUARE_SIZE: f32 = 84.0;
 /// Center the board left of the window origin to leave room for the side panel.
 const BOARD_OFFSET_X: f32 = -180.0;
-const BOARD_OFFSET_Y: f32 = 20.0;
+// Sit the board a little above center so the file labels below it have room
+// to clear the bottom control bar.
+const BOARD_OFFSET_Y: f32 = 48.0;
 
 // Z layers, low to high, so the right things draw on top.
 const Z_SQUARE: f32 = 0.0;
@@ -358,17 +360,17 @@ fn exit_play(mut commands: Commands, play_ui: Query<Entity, With<PlayUi>>) {
 /// Spawn the bottom control bar: a game-control row and a difficulty row.
 fn spawn_controls(commands: &mut Commands) {
     let game_row: Vec<(&str, UiAction, f32)> = vec![
-        ("New Game", UiAction::NewGame, 104.0),
-        ("Play White", UiAction::PlayWhite, 96.0),
-        ("Play Black", UiAction::PlayBlack, 96.0),
-        ("Flip", UiAction::Flip, 64.0),
-        ("Review Games", UiAction::EnterReview, 120.0),
-        ("Puzzles", UiAction::EnterPuzzles, 80.0),
+        ("New Game", UiAction::NewGame, 70.0),
+        ("Play White", UiAction::PlayWhite, 64.0),
+        ("Play Black", UiAction::PlayBlack, 64.0),
+        ("Flip", UiAction::Flip, 40.0),
+        ("Review Games", UiAction::EnterReview, 84.0),
+        ("Puzzles", UiAction::EnterPuzzles, 54.0),
     ];
     let level_row: Vec<(&str, UiAction, f32)> = DIFFICULTIES
         .iter()
         .enumerate()
-        .map(|(i, (label, _))| (*label, UiAction::Difficulty(i), 80.0))
+        .map(|(i, (label, _))| (*label, UiAction::Difficulty(i), 52.0))
         .collect();
 
     commands
@@ -406,7 +408,7 @@ fn spawn_controls(commands: &mut Commands) {
                             Interaction::default(),
                             Node {
                                 width: Val::Px(width),
-                                height: Val::Px(38.0),
+                                height: Val::Px(24.0),
                                 justify_content: JustifyContent::Center,
                                 align_items: AlignItems::Center,
                                 ..default()
@@ -417,7 +419,7 @@ fn spawn_controls(commands: &mut Commands) {
                         .with_child((
                             Text::new(label),
                             TextFont {
-                                font_size: 15.0,
+                                font_size: 11.0,
                                 ..default()
                             },
                             TextColor(Color::srgb(0.92, 0.92, 0.95)),
